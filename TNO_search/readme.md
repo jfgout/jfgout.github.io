@@ -1,0 +1,176 @@
+# tnotrack: recovery manager for the DECam TNO candidates
+
+`tnotrack` is a single Python file for coordinating the recovery of the 127 candidates published in the Hugging Face dataset [huangzs/decam-tno-candidates](https://huggingface.co/datasets/huangzs/decam-tno-candidates) across several observatories.
+
+It does the following:
+
+- **Downloads** each candidate's astrometry (`bodies/<id>/positions.psv`) and the team's orbit files.
+- **Fits its own orbits.** The model integrates the Sun, Jupiter, Saturn, Uranus and Neptune, with light-time and the observer's position on Earth. Outlier rejection is automatic, and a covariance gives the 1σ uncertainty ellipses. Your network's astrometry is added to the fit as soon as you import it.
+- **Computes ephemerides for any MPC observatory code:** RA/Dec, V, rate and position angle, altitude, and the uncertainty ellipse.
+- **Plans a night** at one or more sites. Candidates are ranked by hours above your minimum altitude in darkness, magnitude margin against each station's limit, short arc, recovery status, needing a second night, Moon, galactic crowding, and whether the 3σ region fits in the field.
+- **Keeps a recovery log** of who tried, detected, measured or reported which object, on which night and from which station. You can log the **MPC 80-column tracklets you send to the MPC** directly.
+- **Coordinates the network:** flag **priority targets** and **assign targets to stations**. Collaborators can merge each other's logs, flags and assignments.
+- **Graphical interface** (`gui`): pick a station and a night, then see the candidates ranked and colour-coded by recovery status, along with overall progress. Click a candidate for its altitude chart, tonight's ephemeris and its log, and to record an observation. You can also edit stations and paste astrometry there.
+- **Writes a static HTML report:** a read-only copy of the interface in one file that works offline, so you can email it to your partners or post it.
+
+## Install
+
+You need Python 3.9 or newer, plus `numpy` and `scipy`:
+
+```
+pip install numpy scipy pyerfa
+```
+
+`pyerfa` is optional but recommended. With it, Earth and planet positions are accurate to the kilometre level. Without it, a built-in low-precision theory is used, which gives systematic errors of roughly 0.1–0.3″ at 40 au. That's fine for planning, but not ideal for fitting your own sub-arcsecond astrometry. Run `python tnotrack.py selftest` to check your installation.
+
+## First run
+
+```
+python tnotrack.py sync                    # download the dataset into ./tnotrack_data
+python tnotrack.py obscodes                # MPC observatory list (exact station coordinates)
+python tnotrack.py fit --all               # fit all orbits (well under a minute)
+python tnotrack.py compare                 # sanity check vs. the predictions in the team's orbit files
+python tnotrack.py station add W05 --lim-mag 22.5 --fov 25 --min-alt 25 --sigma 0.4
+python tnotrack.py station add <CODE> --lim-mag 23.5 --fov 12 --min-alt 30   # your 1 m partner, etc.
+```
+
+A station that isn't in the MPC list can be given coordinates directly: `--lat 31.68 --lon -110.88 --alt 2300` (east longitude; negative means west).
+
+## Every night
+
+```
+python tnotrack.py plan --site W05                      # tonight, ranked
+python tnotrack.py plan --site W05,<CODE> --date 2027-01-12 --html plan.html --export-obs obs_tonight
+python tnotrack.py ephem C504 --site W05 --start 2027-01-12T02:00 --days 1 --step 30m
+python tnotrack.py obs C504 --format mpc               # all astrometry of a candidate (or --format psv)
+```
+
+## Recovery status
+
+| Status | Meaning |
+|---|---|
+| open | no activity yet |
+| planned | a station has logged a plan |
+| attempted | searched for but not seen (`attempted` / `not_found`) |
+| reported | observed on **one** night |
+| recovered | observed on **two or more** nights |
+
+A night counts as observed if any station logged `detected`, `measured` or `reported` for it, or if network astrometry from that night is accepted by the orbit fit. Two stations on the same night count as one night. Positions that the fit rejects don't count.
+
+## Logging MPC tracklets
+
+Paste or pass the report exactly as you sent it to the MPC. Header lines (COD, OBS, MEA, TEL…) are fine:
+
+```
+python tnotrack.py tracklet sent_to_mpc.txt --dry-run   # preview: identification and offset from prediction
+python tnotrack.py tracklet sent_to_mpc.txt             # store it
+```
+
+For each tracklet (one object, one station, one night), the program does the following:
+
+1. **Identifies the candidate.** It uses the designation in columns 6–12 (e.g. `C504`, or the MPC designation set with `cand set`). If that doesn't match, it compares the position with every candidate's prediction and accepts the nearest one within max(60″, 5σ). `--cand` forces a candidate.
+2. **Reports the offset** from the predicted position, in arcseconds and in σ. It warns when the offset is suspicious, or when no candidate is near.
+3. **Stores the astrometry,** using your station's σ for the weights.
+4. **Writes a `reported` log entry** for that candidate, night and station. The entry keeps the tracklet text, and the observer comes from the OBS line or `--observer`. Logging the same night again updates that entry instead of duplicating it.
+5. **Refits the orbit.** It warns if the fit rejects the new positions, which usually means a misidentification.
+
+In the interface: **Log tracklet…**, then paste, *Preview*, and *Log tracklet(s)*.
+
+### Correcting a tracklet or a report
+
+Each log entry remembers the positions its tracklet added. In the candidate panel, click **edit** on an entry. You can change any field or the tracklet text, or choose another candidate if it was misidentified.
+
+- **Preview** shows the corrected tracklet's offset from the prediction, and what would change.
+- **Save** replaces the old positions with the new ones and refits the orbit (or both orbits, after a move).
+- **Delete entry…** (or ✕ in the log) removes the entry and its positions.
+
+The same from the command line:
+
+```
+python tnotrack.py log list --cand C504                         # find the entry id
+python tnotrack.py log show 4ef0                                # the entry, its tracklet, its positions
+python tnotrack.py log edit 4ef0 --tracklet corrected.txt --dry-run
+python tnotrack.py log edit 4ef0 --tracklet corrected.txt       # replace the tracklet and its positions
+python tnotrack.py log edit 4ef0 --cand C275                    # wrong object: move entry and positions
+python tnotrack.py log edit 4ef0 --notes "seeing 3\"" --mag 22.1
+python tnotrack.py log rm 4ef0                                  # delete entry and positions (--keep-obs keeps them)
+```
+
+Edits and deletions travel with `log export` / `log import`. A partner's copy updates the entry and its positions, a deleted entry disappears there too, and the affected orbits are refitted.
+
+## Priority targets and station assignments
+
+```
+python tnotrack.py priority add C504 C275        # flag (rm to unflag; list)
+python tnotrack.py assign add C504 --site W05    # assign (rm to unassign; list; several codes: --site W05,G40)
+python tnotrack.py plan --site W05 --mine        # only targets assigned to W05 (--priority-only also exists)
+python tnotrack.py cand list --priority          # or --site W05
+```
+
+These change the planner score:
+
+| Condition | Score change |
+|---|---|
+| Priority target | +20 |
+| Assigned to the station being planned | +15 |
+| Assigned only to other stations | −10, so stations don't duplicate effort |
+
+The weights are in `SCORE`. In the interface, click the ★ in the table to flag a target, and tick stations in the candidate panel to assign it. The ★-only and "assigned to this station" checkboxes filter the list. The progress panel lists the priority targets and each station's assignments. The report has a *Priority targets and assignments* section.
+
+## Recording what happened
+
+```
+python tnotrack.py log add C504 --site W05 --observer "A. Observer" --status detected --mag 22.3 --notes "6x300s"
+python tnotrack.py log add C092 C275 --site <CODE> --observer "Partner" --status not_found --lim-mag 23.4
+python tnotrack.py log list                             # or --cand C504 / --site W05
+python tnotrack.py log edit 1b0d --status reported      # first characters of the id are enough
+python tnotrack.py import my_measurements.txt --source W05   # ADES PSV/XML or MPC 80-column; refits automatically
+python tnotrack.py cand set C504 --designation "2026 XY123"  # once the MPC designates it (then MPC lines with it are matched)
+python tnotrack.py cand list --status recovered
+```
+
+The log statuses are `planned`, `attempted`, `detected`, `not_found`, `measured`, `reported` and `weather`. Imported astrometry is matched to a candidate through the trkSub or designation field, such as `C504` in columns 6–12 of an MPC line. If the lines don't name a candidate, add `--cand C504`. A network observation counts as a recovery only if the orbit fit accepts it. If a fit rejects a position, look at it with `obs C504`. Use `exclude <oid>` to drop a bad position for good.
+
+## Graphical interface
+
+```
+python tnotrack.py gui
+```
+
+This opens the interface in your web browser; it runs locally, and nothing is sent anywhere. It has:
+
+- **Three tabs:** *Station plan* (the ranked list for the chosen station and night), *Most promising · all stations*, and *Sky map*.
+- **Header:** the station picker, the night (‹ › to step through nights, *Tonight*), and optional overrides for the limiting magnitude and minimum altitude.
+- **Ranking choice:**
+  - *Planner score:* adds recovery urgency (short arc, not yet recovered, needs a second night, recently observed) and penalties (Moon, crowded field, large uncertainty).
+  - *Magnitude + time:* only how far the candidate is below the station's limit, and how many hours it is observable over the next 30 nights.
+- **Sliders:**
+  - *V ≤* shows only candidates at least this bright. It stops at 25, so fainter objects are always hidden.
+  - *Hours ≥* shows only candidates observable at least this long, counting either tonight or the next 30 nights (choose in the menu next to it).
+  - *σ ≤* shows only candidates whose 1σ position uncertainty (error-ellipse semi-major axis) is at most the chosen value. This slider is logarithmic, from fractions of an arcsecond to arcminutes.
+
+  The sliders filter the station table, the most-promising table and the sky map, and *reset* clears them. They also work in the static report.
+- **Candidate table:** each row is tinted with the status colour (open, planned, attempted, recovered, reported). Use the status chips to filter, the checkbox to include objects that are too faint or not observable, and the column headers to sort.
+- **Progress panel:** status counts, log entries by station, and recent activity.
+- **Candidate panel** (click a row): altitude through the night, an hourly ephemeris with uncertainties, the recovery log, network astrometry and download links. It also has a form to log an observation; your observer name is remembered.
+- **Stations…:** add or edit stations (limit V, field of view, minimum altitude, σ, time zone, and coordinates if needed). **Import astrometry…:** paste measurements; the affected orbits are refitted.
+
+`python tnotrack.py gui --host 0.0.0.0` makes it reachable by others on your local network, at `http://<your computer's address>:8765`. `serve` is the same thing without opening a browser.
+
+## Sharing progress
+
+- `python tnotrack.py report --out progress.html` writes **the same interface as a single read-only file**. It has the same tabs, station picker, filters, sorting, colours, progress panel and candidate panel (altitude chart, ephemeris, log, tracklets, astrometry download). Everything is embedded, so it works offline and can be emailed or posted. Only the editing controls are missing: logging, tracklets, import, stations, ★ and assignments.
+  - It opens on *Most promising · all stations*. That tab ranks candidates by magnitude margin (station limit − V, capped at 1.5 mag) and observable hours over the next 30 nights (capped at 3 h/night), each counting for half; `--window` changes the number of nights.
+  - `--date` sets the first night (default tonight), and `--nights 7` includes a week so the ‹ › arrows work. Expect roughly 2 MB for one night with the full dataset, plus about 0.8 MB for each additional night with two stations.
+  - The **Report** button in the interface downloads the snapshot for the night you're viewing.
+- `report --classic` gives the earlier long-form page, with all sections on one page and suitable for printing.
+- Don't expose the interface to the internet: it has no login.
+- Collaborators who run their own copy can swap progress. Run `log export mine.json` and send the file; the receiver runs `log import mine.json`. The file carries the log (with tracklets), the priority flags and the assignments. When the same item was edited on both sides, the newer edit wins.
+
+## Notes
+
+- **Times.** All times are UT. A night is labelled with the evening date at the station, so the UT times of a night often fall on the next calendar day. The station's `--tz` (or its longitude, if `--tz` isn't set) is used only to decide which date "tonight" is.
+- **Uncertainties.** They are formal 1σ values, linearised and scaled by the fit's reduced χ². For very short arcs they are approximate, so cover the 3σ region.
+- **Scoring.** The planner's weights are in the `SCORE` dictionary near the top of the file.
+- **Upgrading.** Databases created by the earlier version are upgraded automatically the first time you run this one.
+- **Data location.** Everything lives in `tnotrack_data/tnotrack.db` (SQLite). Back it up, or point `--db` at a shared copy.

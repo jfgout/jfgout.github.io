@@ -2369,7 +2369,9 @@ def promising_list(plans, seasons):
             nw = s["nights"] if s else r.get("nights_win", int(r["hours"] >= 1))
             p = promise_score(r["margin"], hw, days)
             r.update(hours_win=hw, nights_win=nw, promise=p, window_days=days)
-            per_site.setdefault(r["cid"], []).append((site.code, r["hours"], hw, r["margin"]))
+            per_site.setdefault(r["cid"], []).append((site.code, r["hours"], hw, r["margin"],
+                                                      r["tbest"] if r["observable"] else None,
+                                                      r["maxalt"] if r["observable"] else None, nw))
             if r["cid"] not in best or p > best[r["cid"]]["promise"]:
                 best[r["cid"]] = dict(cid=r["cid"], site=site, meta=meta, row=r, promise=p, days=days)
     out = []
@@ -2404,7 +2406,7 @@ def promising_html(entries, status, top=25):
         st = status.get(b["cid"], {})
         col = STATUS_COLORS.get(st.get("status", "open"), "#888")
         sites = " · ".join(f"{c}: {t:.1f}/{w:.0f}" + ("" if m is not None and math.isfinite(m) and m >= 0 else " (faint)")
-                           for c, t, w, m in b["per_site"])
+                           for c, t, w, m, *_ in b["per_site"])
         last = st.get("last_log") or ""
         cells = [(k, k), (f'<a href="#cand-{_e(b["cid"])}"><b>{_e(b["cid"])}</b></a>' + (" ★" if st.get("priority") else ""), b["cid"]),
                  (pill(st.get("status", "open")), STATUS_RANK.get(st.get("status", "open"), 0)),
@@ -2620,8 +2622,9 @@ def promising_payload(entries, status, date, window_days):
                          hours=r["hours"], hours_win=r.get("hours_win"), nights_win=r.get("nights_win"),
                          best_ut=hm(r["tbest"]) if r["observable"] else "",
                          maxalt=r["maxalt"] if r["observable"] else None, smaj=r["smaj"],
-                         per_site=[dict(code=c, tonight=t, win=w, faint=not (m is not None and math.isfinite(m) and m >= 0))
-                                   for c, t, w, m in b["per_site"]], last=st.get("last_log")))
+                         per_site=[dict(code=c, tonight=t, win=w, margin=m, nights=nw, best_ut=hm(tb) if tb is not None else "",
+                                        maxalt=ma, faint=not (m is not None and math.isfinite(m) and m >= 0))
+                                   for c, t, w, m, tb, ma, nw in b["per_site"]], last=st.get("last_log")))
     return dict(date=date, days=entries[0]["days"] if entries else window_days, rows=rows)
 
 
@@ -2829,7 +2832,7 @@ table.trk td{white-space:normal}
 <div id="toast"></div>
 <script>
 const $=s=>document.querySelector(s);
-let DETAIL=null,EDIT=null,INIT=null,PLAN=null,PROM=null,statusFilter='all',COLORS={},SEL=null,sortKey=null,sortAsc=false,VIEW='station';
+let SEQ={plan:0,prom:0,sky:0,cand:0},DETAIL=null,EDIT=null,INIT=null,PLAN=null,PROM=null,statusFilter='all',COLORS={},SEL=null,sortKey=null,sortAsc=false,VIEW='station';
 const S=window.STATIC||null,RO=!!S;
 const LS={get:k=>{try{return localStorage.getItem(k)}catch(e){return null}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}}};
 function staticApi(p,body){
@@ -2900,7 +2903,8 @@ function setView(v){VIEW=v;LS.set(RO?'tt_view_ro':'tt_view',v);document.querySel
  ['station','promising','sky'].forEach(k=>$('#v-'+k).hidden=k!=v);loadView()}
 async function loadView(){if(VIEW=='promising')await loadPromising();else if(VIEW=='sky')await loadSky()}
 async function loadPromising(){$('#pnote').innerHTML='<span class="spin"></span>Ranking candidates for all stations…';
- try{PROM=await api('/api/promising?'+new URLSearchParams({date:$('#date').value}))}catch(e){$('#pnote').textContent='Error: '+e.message;$('#ptbl tbody').innerHTML='';return}
+ const my=++SEQ.prom;let res;try{res=await api('/api/promising?'+new URLSearchParams({date:$('#date').value}))}catch(e){if(my===SEQ.prom){$('#pnote').textContent='Error: '+e.message;$('#ptbl tbody').innerHTML=''}return}
+ if(my!==SEQ.prom)return;PROM=res;
  renderPromising()}
 let FV=null,FH=0,FS=null,VDMAX=null,SLO=0.01,SHI=100;const VCAP=25;
 function hoursOf(r){return $('#hmode').value=='win'?(r.hours_win||0):(r.hours||0)}
@@ -2924,18 +2928,22 @@ function onSlide(){const vm=$('#vmax');FV=(+vm.value>=+vm.max&&(VDMAX==null||VDM
 function renderAllViews(){renderTable();if(PROM&&VIEW=='promising')renderPromising();filterSky()}
 function filterSky(){if(!PLAN)return;const by={};PLAN.rows.forEach(r=>by[r.cid]=r);
  document.querySelectorAll('#sky a').forEach(a=>{const r=by[(a.getAttribute('href')||'').replace('#cand-','')];a.style.display=(!r||passF(r))?'':'none'})}
-function renderPromising(){const N=PROM.days,rowsAll=PROM.rows,rows=rowsAll.filter(passF);
- $('#pnote').innerHTML=`Night of ${esc(PROM.date)}. Ranked by magnitude margin (station limit − V, up to 1.5 mag) and hours above the minimum altitude in darkness over the next ${N} nights (up to 3 h/night on average), half each. Best station shown; candidates too faint or not observable from every station are left out. ★ = priority.`;
- $('#ptbl thead').innerHTML='<tr>'+['#','★','ID','Status','Assigned','Promise','V','Δmag','Best stn','Hrs tonight',`Hrs next ${N} n`,'Nights ≥1h','Best UT','Max alt','1σ″','All stations (h tonight / next n)','Last activity'].map(h=>`<th>${h}</th>`).join('')+'</tr>';
+function renderPromising(){const N=PROM.days,sel=$('#station').value;
+ // the ranking is across all stations; the per-night columns show the station selected at the top
+ const rowsAll=PROM.rows.map(r=>{const p=r.per_site.find(x=>x.code==sel);
+   return Object.assign({},r,p?{margin:p.margin,hours:p.tonight,hours_win:p.win,nights_win:p.nights,best_ut:p.best_ut,maxalt:p.maxalt,faint_here:p.faint}:{margin:null,hours:0,hours_win:0,nights_win:null,best_ut:'',maxalt:null,faint_here:true})});
+ const rows=rowsAll.filter(passF);
+ $('#pnote').innerHTML=`Night of ${esc(PROM.date)}. Ranked across all stations by magnitude margin (station limit − V, up to 1.5 mag) and hours above the minimum altitude in darkness over the next ${N} nights (up to 3 h/night on average), half each, at each candidate's best station. Columns marked <b>${esc(sel)}</b> refer to the station selected at the top. ★ = priority.`;
+ $('#ptbl thead').innerHTML='<tr>'+['#','★','ID','Status','Assigned','Promise','V','Best stn',`Δmag ${sel}`,`Hrs tonight ${sel}`,`Hrs next ${N} n ${sel}`,`Nights ≥1h ${sel}`,`Best UT ${sel}`,`Max alt ${sel}`,'1σ″','All stations (h tonight / next n)','Last activity'].map(h=>`<th>${esc(h)}</th>`).join('')+'</tr>';
  $('#ptbl tbody').innerHTML=rows.length?rows.map((r,i)=>{const c=COLORS[r.status]||'#888';return `<tr data-c="${esc(r.cid)}" style="cursor:pointer;background:${tint(c,.12)};box-shadow:inset 4px 0 0 ${c}">
  <td class="num">${i+1}</td><td class="star${r.priority?' on':''}">★</td><td><b>${esc(r.cid)}</b></td><td title="${esc(INIT.status_help[r.status]||'')}">${pill(r.status)}</td>
- <td>${r.assigned.map(a=>`<span class="asg">${esc(a)}</span>`).join('')}</td><td class="num"><b>${f(r.promise,0)}</b></td><td class="num">${f(r.V)}</td><td class="num">${sgn(r.margin)}</td><td>${esc(r.site)}</td>
+ <td>${r.assigned.map(a=>`<span class="asg">${esc(a)}</span>`).join('')}</td><td class="num"><b>${f(r.promise,0)}</b></td><td class="num">${f(r.V)}</td><td>${esc(r.site)}</td><td class="num${r.faint_here?' mut':''}" title="${r.faint_here?'fainter than the limit of '+esc(sel):''}">${sgn(r.margin)}</td>
  <td class="num">${f(r.hours)}</td><td class="num">${f(r.hours_win,0)}</td><td class="num">${r.nights_win??'–'}</td><td>${esc(r.best_ut||'–')}</td><td class="num">${r.maxalt!=null?f(r.maxalt,0)+'°':'–'}</td><td class="num">${sg(r.smaj)}</td>
- <td class="small">${r.per_site.map(p=>`${esc(p.code)}: ${f(p.tonight)}/${f(p.win,0)}${p.faint?' <span class="mut">(faint)</span>':''}`).join(' · ')}</td><td>${esc(r.last||'')}</td></tr>`}).join(''):`<tr><td colspan="17" class="empty">${rowsAll.length?'No candidate passes the sliders.':'No candidate is bright enough and observable from the configured stations.'}</td></tr>`;
+ <td class="small">${r.per_site.map(p=>`${p.code==sel?'<b>':''}${esc(p.code)}: ${f(p.tonight)}/${f(p.win,0)}${p.code==sel?'</b>':''}${p.faint?' <span class="mut">(faint)</span>':''}`).join(' · ')}</td><td>${esc(r.last||'')}</td></tr>`}).join(''):`<tr><td colspan="17" class="empty">${rowsAll.length?'No candidate passes the sliders.':'No candidate is bright enough and observable from the configured stations.'}</td></tr>`;
  if(rowsAll.length>rows.length)$('#pnote').innerHTML+=` <b>${rowsAll.length-rows.length} hidden by the sliders.</b>`;
  document.querySelectorAll('#ptbl tbody tr[data-c]').forEach(tr=>tr.onclick=()=>openCand(tr.dataset.c))}
 async function loadSky(){$('#sky').innerHTML='<span class="spin"></span>Drawing…';
- try{const r=await api('/api/skymap?'+new URLSearchParams({site:$('#station').value,date:$('#date').value}));
+ const my=++SEQ.sky;try{const r=await api('/api/skymap?'+new URLSearchParams({site:$('#station').value,date:$('#date').value}));if(my!==SEQ.sky)return;
   $('#sky').innerHTML=r.svg+`<div class="small mut" style="margin-top:6px">Positions at mid-night from ${esc($('#station').value)}; colour = recovery status; gold line = ecliptic, purple dashed = galactic plane, red dashed = southern limit for a transit above the station's minimum altitude. Click a dot for details.</div>`;
   document.querySelectorAll('#sky a').forEach(a=>{const cid=(a.getAttribute('href')||'').replace('#cand-','');a.onclick=e=>{e.preventDefault();openCand(cid)}});filterSky()}
  catch(e){$('#sky').textContent='Error: '+e.message}}
@@ -2943,7 +2951,8 @@ async function loadPlan(){
  const st=$('#station').value;if(!st)return;LS.set('tt_station',st);
  const q=new URLSearchParams({site:st,date:$('#date').value,lim:$('#lim').value,minalt:$('#minalt').value});
  $('#summary').innerHTML='<span class="spin"></span>Computing positions for '+esc(st)+'…';
- try{PLAN=await api('/api/plan?'+q)}catch(e){$('#summary').textContent='Error: '+e.message;return}
+ const my=++SEQ.plan;let res;try{res=await api('/api/plan?'+q)}catch(e){if(my===SEQ.plan)$('#summary').textContent='Error: '+e.message;return}
+ if(my!==SEQ.plan)return;PLAN=res;
  $('#date').value=PLAN.meta.date;$('#lim').placeholder=PLAN.meta.lim;$('#minalt').placeholder=PLAN.meta.min_alt;
  $('#summary').textContent=PLAN.meta.summary;sliderRanges();renderTable()}
 const COLS=[
@@ -3005,7 +3014,8 @@ function chartSVG(c){if(!c)return'';const W=560,H=150,L=28,B=18,n=c.t.length,X=i
 async function openCand(cid){
  SEL=cid;document.querySelectorAll('#tbl tbody tr').forEach(t=>t.classList.toggle('sel',t.dataset.c==cid));
  $('#drawer').classList.add('open');$('#dcontent').innerHTML='<span class="spin"></span>Loading '+esc(cid)+'…';
- let d;try{d=await api('/api/cand?'+new URLSearchParams({id:cid,site:$('#station').value,date:$('#date').value}))}catch(e){$('#dcontent').textContent=e.message;return}
+ const my=++SEQ.cand;let d;try{d=await api('/api/cand?'+new URLSearchParams({id:cid,site:$('#station').value,date:$('#date').value}))}catch(e){if(my===SEQ.cand)$('#dcontent').textContent=e.message;return}
+ if(my!==SEQ.cand)return;
  if(SEL!=cid)return;DETAIL=d;const o=d.orbit||{};const row=PLAN&&PLAN.rows.find(r=>r.cid==cid)||{};
  const st=$('#station').value,night=(d.night&&d.night.date)||$('#date').value;
  const stns=INIT.stations.map(s=>s.code);

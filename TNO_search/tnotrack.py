@@ -1825,6 +1825,25 @@ def alt_series(site, vec, mjd_utc):
     return np.degrees(np.arcsin(np.clip(math.sin(phi) * np.sin(dec) + math.cos(phi) * np.cos(dec) * np.cos(H), -1, 1)))
 
 
+def sun_moon(site, mjd_utc, ra_deg, dec_deg):
+    """Sun and Moon altitude (deg), Moon-candidate separation (deg) and Moon illuminated fraction at the
+    given UTC times for a candidate at ra/dec (deg, one value per time).  Moon position is topocentric."""
+    t = np.atleast_1d(np.asarray(mjd_utc, float))
+    tdb = utc_to_tdb(t)
+    sun = -earth_helio(tdb)
+    moon = moon_geo(tdb) - site.geo_pos(t)
+    obj = radec_to_vec(np.radians(np.atleast_1d(ra_deg)), np.radians(np.atleast_1d(dec_deg)))
+    mu = moon / np.linalg.norm(moon, axis=1)[:, None]
+    su = sun / np.linalg.norm(sun, axis=1)[:, None]
+    out = dict(moon_sep=np.degrees(np.arccos(np.clip(np.einsum("ij,ij->i", obj, mu), -1, 1))),
+               moon_illum=(1 - np.einsum("ij,ij->i", su, mu)) / 2)
+    if site.geocentric:
+        out.update(sun_alt=np.full(len(t), np.nan), moon_alt=np.full(len(t), np.nan))
+    else:
+        out.update(sun_alt=alt_series(site, sun, t), moon_alt=alt_series(site, moon, t))
+    return out
+
+
 def resolve_night(site, date_arg):
     if not date_arg or date_arg in ("tonight", "today", "now"):
         loc = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=site.tz_hours)
@@ -2546,7 +2565,8 @@ def cand_static(db, cid, st=None):
         el = state_to_elements(orb["x"])
         out["orbit"] = dict(rms=orb["rms"], n_used=orb["n_used"], n_total=orb["n_total"], arc_yr=orb["arc_days"] / 365.25,
                             first=mjd_to_iso(orb["first_mjd"], 0)[:10], last=mjd_to_iso(orb["last_mjd"], 0)[:10],
-                            a=el["a"], e=el["e"], i=el["i"], q=el["q"], r=el["r"], fitted_at=orb["fitted_at"], start=orb["guess"])
+                            a=el["a"], e=el["e"], i=el["i"], q=el["q"], r=el["r"], fitted_at=orb["fitted_at"], start=orb["guess"],
+                            node=el["node"], argperi=el["argperi"], M=el.get("M"), Q=el.get("Q"), epoch=orb["epoch"])
     return out
 
 
@@ -2571,9 +2591,13 @@ def cand_night(db, orb, site, date, ni=None):
         if len(ts):
             e = ephemeris(orb, site, ts)
             alts = [site.altitude([e["ra"][k]], [e["dec"][k]], [ts[k]])[0, 0] for k in range(len(ts))]
-            out["eph"] = [dict(ut=hm(ts[k]), ra=ra_hms(e["ra"][k], 2), dec=dec_dms(e["dec"][k], 1),
+            sm = sun_moon(site, ts, e["ra"], e["dec"])
+            out["eph"] = [dict(ut=hm(ts[k]), ra=ra_hms(e["ra"][k], 1), dec=dec_dms(e["dec"][k], 0),
                                alt=round(float(alts[k]), 1), V=e["V"][k], rate=e["rate"][k], pa=e["rate_pa"][k],
-                               smaj=e["smaj"][k], smin=e["smin"][k], unc_pa=e["unc_pa"][k]) for k in range(len(ts))]
+                               smaj=e["smaj"][k], smin=e["smin"][k], unc_pa=e["unc_pa"][k],
+                               sun_alt=round(float(sm["sun_alt"][k]), 1), elong=round(float(e["elong"][k]), 1),
+                               moon_alt=round(float(sm["moon_alt"][k]), 1), moon_sep=round(float(sm["moon_sep"][k]), 1),
+                               moon_illum=round(float(sm["moon_illum"][k]), 3)) for k in range(len(ts))]
     return out
 
 
@@ -2598,7 +2622,8 @@ def init_payload(db, window_days, read_only=False):
     return dict(version=__version__, stations=st, statuses=list(STATUS_RANK), colors=STATUS_COLORS,
                 log_statuses=LOG_STATUSES, candidates=db.candidate_ids(), backend=ephemeris_backend(),
                 n_orbits=len(db.q("SELECT 1 FROM orbits")), window_days=window_days, status_help=STATUS_HELP,
-                read_only=read_only)
+                read_only=read_only,
+                planets={k: _STANDISH[k] for k in ("emb", "jupiter", "saturn", "uranus", "neptune")})
 
 
 def plan_payload(site, rows, meta, window_days):
@@ -2748,7 +2773,7 @@ td.num,th.num{text-align:right}td.notes{white-space:normal;min-width:190px}
 .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:4px;vertical-align:baseline}
 ul.recent{list-style:none;padding:0;margin:0;font-size:12px}ul.recent li{padding:4px 0;border-bottom:1px solid var(--line)}
 ul.recent a{cursor:pointer;color:var(--acc)}
-.drawer{position:fixed;top:0;right:0;width:min(600px,100vw);height:100vh;background:var(--card);box-shadow:var(--shadow);z-index:20;overflow:auto;padding:16px 18px;transform:translateX(105%);transition:transform .18s ease}
+.drawer{position:fixed;top:0;right:0;width:min(680px,100vw);height:100vh;background:var(--card);box-shadow:var(--shadow);z-index:20;overflow:auto;padding:16px 18px;transform:translateX(105%);transition:transform .18s ease}
 .drawer.open{transform:none}.drawer h2{margin:0;font-size:20px}.close{position:absolute;top:10px;right:12px;font-size:20px;background:none;border:0;color:var(--mut)}
 .kv{display:grid;grid-template-columns:repeat(3,1fr);gap:6px 12px;font-size:12px;margin:10px 0}.kv div b{display:block;font-size:14px;color:var(--fg)}
 form.log{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;background:var(--bg);padding:10px;border-radius:10px;border:1px solid var(--line)}
@@ -2758,6 +2783,7 @@ form.log .wide{grid-column:span 3}form.log button{grid-column:span 3}
 .modal table input{width:100%;min-width:52px;padding:3px 5px}
 #toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#111;color:#fff;padding:8px 14px;border-radius:8px;font-size:13px;opacity:0;transition:opacity .2s;z-index:40;pointer-events:none}
 #toast.show{opacity:.92}#toast.err{background:#b91c1c}
+#dcontent table.small th,#dcontent table.small td{padding:4px 5px}
 svg text{fill:var(--mut);font-size:10px}pre{font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap}
 .empty{padding:30px;text-align:center;color:var(--mut)}
 .star{cursor:pointer;font-size:16px;color:var(--line);user-select:none;text-align:center}.star.on{color:#f5b301}
@@ -2772,6 +2798,13 @@ table.trk td{white-space:normal}
 .tab.on{color:var(--fg);border-bottom-color:var(--acc)}
 #robanner{display:none;background:var(--hl);border-bottom:1px solid var(--line);padding:6px 18px;font-size:12px;color:var(--mut)}
 .ro #robanner{display:block}.ro .rw{display:none!important}.ro .star{cursor:default}
+.orb3 canvas{display:block;width:100%;height:380px;background:var(--card);border:1px solid var(--line);border-radius:10px;cursor:grab;touch-action:none}
+.orb3 canvas:active{cursor:grabbing}.orbbar{display:flex;gap:4px;align-items:center;margin-bottom:6px}.orbbar .zb{padding:1px 9px}.orbbar .sep{width:8px}
+.orbtime{display:flex;gap:6px;align-items:center;margin:6px 0}.orbtime input[type=range]{flex:1;accent-color:var(--acc)}.orbtime input[type=date]{padding:2px 6px;font-size:12px}
+.orb3:fullscreen{background:var(--bg);padding:16px;display:flex;flex-direction:column;height:100vh;box-sizing:border-box}
+.orb3:fullscreen canvas{flex:1 1 0;min-height:0;height:0}.orb3:fullscreen .orbtime,.orb3:fullscreen .orbbar,.orb3:fullscreen #orbpos,.orb3:fullscreen .orbhint{flex:none}
+.orb3:-webkit-full-screen{background:var(--bg);padding:16px;display:flex;flex-direction:column;height:100vh;box-sizing:border-box}
+.orb3:-webkit-full-screen canvas{flex:1 1 0;min-height:0;height:0}
 .fbar{display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin:0 0 10px;padding:7px 12px;background:var(--card);border:1px solid var(--line);border-radius:10px}
 .sl{flex-direction:row;align-items:center;gap:8px;font-size:12px;color:var(--fg)}.sl input[type=range]{width:170px;accent-color:var(--acc);padding:0}
 .sl b{min-width:52px;display:inline-block;font-variant-numeric:tabular-nums}.fbar select{padding:2px 6px;font-size:12px}
@@ -3002,6 +3035,87 @@ async function loadProgress(){
  $('#recent').innerHTML=P.recent.length?P.recent.map(L=>`<li><span class="dot" style="background:${COLORS[{detected:'reported',measured:'reported',not_found:'attempted',weather:'open'}[L.status]||L.status]||'#888'}"></span>
   <a onclick="openCand('${esc(L.cand_id)}')">${esc(L.cand_id)}</a> ${esc(L.status)} · ${esc(L.night)} · ${esc(L.station||'')} ${esc(L.observer||'')}</li>`).join(''):'<li class="mut">Nothing yet.</li>'}
 function closeDrawer(){$('#drawer').classList.remove('open');SEL=null;document.querySelectorAll('#tbl tr.sel').forEach(t=>t.classList.remove('sel'))}
+// ---- orbit diagram (two-body, heliocentric ecliptic J2000; planets from JPL mean elements) ----
+const KG=0.01720209895,D2R=Math.PI/180;let ORB=null;
+function solveE(M,e){let E=M+e*Math.sin(M);for(let k=0;k<50;k++){const d=(E-e*Math.sin(E)-M)/(1-e*Math.cos(E));E-=d;if(Math.abs(d)<1e-12)break}return E}
+function rotEl(el,xp,yp){const O=el.node*D2R,w=el.w*D2R,i=el.i*D2R,cO=Math.cos(O),sO=Math.sin(O),cw=Math.cos(w),sw=Math.sin(w),ci=Math.cos(i),si=Math.sin(i);
+ return [(cw*cO-sw*sO*ci)*xp+(-sw*cO-cw*sO*ci)*yp,(cw*sO+sw*cO*ci)*xp+(-sw*sO+cw*cO*ci)*yp,(sw*si)*xp+(cw*si)*yp]}
+function atE(el,E){return rotEl(el,el.a*(Math.cos(E)-el.e),el.a*Math.sqrt(1-el.e*el.e)*Math.sin(E))}
+function posAt(el,mjd){const n=KG/Math.pow(el.a,1.5)/D2R;let M=((el.M+n*(mjd-el.epoch))%360+540)%360-180;return atE(el,solveE(M*D2R,el.e))}
+function ellPts(el,N){const p=[];for(let k=0;k<=N;k++)p.push(atE(el,2*Math.PI*k/N));return p}
+function planetEl(name,mjd){const [e0,r]=INIT.planets[name],T=(mjd-51544.5)/36525,v=e0.map((x,k)=>x+r[k]*T);return {a:v[0],e:v[1],i:v[2],node:v[5],w:v[4]-v[5],M:v[3]-v[4],epoch:mjd}}
+function niceBar(R){const t=R/3,p=Math.pow(10,Math.floor(Math.log10(t)));for(const m of [1,2,5,10])if(m*p>=t*0.7)return m*p;return 10*p}
+// interactive 3D view: orthographic projection, drag = rotate, wheel = zoom, shift/right-drag = pan
+let OV={az:0,el:90,zoom:1,px:0,py:0},O3=null,OT=0,OPLAY=null;
+const mjdISO=m=>new Date((m-40587)*86400000).toISOString().slice(0,10),mjdUT=m=>new Date((m-40587)*86400000).toISOString().slice(0,16).replace('T',' ')+' UT';let OCID=null;
+const isoMJD=s=>{const [y,mo,d]=s.split('-').map(Number);const t=new Date(0);t.setUTCFullYear(y,mo-1,d);t.setUTCHours(0,0,0,0);return t.getTime()/86400000+40587};
+function orbSetup(){const o=ORB.o;if(!o||o.a==null||!(o.e<1)||o.M==null)return null;
+ const el={a:o.a,e:o.e,i:o.i,node:o.node,w:o.argperi,M:o.M,epoch:o.epoch},mjd=ORB.mjd,Q=o.a*(1+o.e);
+ const pl=[['emb','Earth','#4f8fd8'],['jupiter','J','#c08a55'],['saturn','S','#c8b26a'],['uranus','U','#5fb3b3'],['neptune','N','#4f6fd8']].map(([nm,lab,c])=>{const pe=planetEl(nm,mjd);return {nm,lab,c,a:pe.a,orbit:ellPts(pe,180)}});
+ const ring=(r,ccw)=>{const p=[];for(let k=0;k<=120;k++){const t=(ccw?1:-1)*2*Math.PI*k/120;p.push([r*Math.cos(t),r*Math.sin(t),0])}return p};
+ return {el,o,Q,P:Math.min(Math.pow(o.a,1.5),1000),R:Math.min(Math.max(1.08*Q,35),3000),pl,orbit:ellPts(el,360),q:atE(el,0),kb:[ring(50,true),ring(30,false)]}}
+function orbRender(){const cv=$('#orbcv');if(!cv||!O3)return;const dpr=window.devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;
+ if(cv.width!==Math.round(W*dpr)||cv.height!==Math.round(H*dpr)){cv.width=Math.round(W*dpr);cv.height=Math.round(H*dpr)}
+ const g=cv.getContext('2d');g.setTransform(dpr,0,0,dpr,0,0);g.clearRect(0,0,W,H);
+ const css=getComputedStyle(document.body),fg=css.getPropertyValue('--fg').trim()||'#222',mut=css.getPropertyValue('--mut').trim()||'#888',acc=css.getPropertyValue('--acc').trim()||'#2563eb';
+ const a=OV.az*D2R,e=OV.el*D2R,ca=Math.cos(a),sa=Math.sin(a),se=Math.sin(e),ce=Math.cos(e),k=(Math.min(W,H)/2-12)/O3.R*OV.zoom,cx=W/2+OV.px,cy=H/2+OV.py;
+ const P=v=>{const x1=v[0]*ca+v[1]*sa,y1=-v[0]*sa+v[1]*ca;return [cx+x1*k,cy-(y1*se+v[2]*ce)*k]};
+ const line=(pts,col,w,dash,alpha)=>{g.beginPath();pts.forEach((v,i)=>{const q=P(v);i?g.lineTo(q[0],q[1]):g.moveTo(q[0],q[1])});g.strokeStyle=col;g.lineWidth=w;g.globalAlpha=alpha??1;g.setLineDash(dash||[]);g.stroke();g.globalAlpha=1;g.setLineDash([])};
+ const dot=(v,r,col,lab,bold)=>{const q=P(v);g.beginPath();g.arc(q[0],q[1],r,0,2*Math.PI);g.fillStyle=col;g.fill();if(lab){g.fillStyle=bold?fg:mut;g.font=(bold?'600 ':'')+'11px system-ui,sans-serif';g.fillText(lab,q[0]+r+3,q[1]-3)}};
+ // Kuiper belt ring in the ecliptic plane
+ g.beginPath();for(const ring of O3.kb)ring.forEach((v,i)=>{const q=P(v);i?g.lineTo(q[0],q[1]):g.moveTo(q[0],q[1])});g.fillStyle='rgba(139,92,246,.08)';g.fill('evenodd');
+ // vernal equinox direction
+ line([[0,0,0],[O3.R*0.95,0,0]],mut,1,[2,3],.6);{const q=P([O3.R*0.97,0,0]);g.fillStyle=mut;g.font='12px system-ui';g.fillText('♈︎',q[0]-4,q[1]+4)}
+ const mjd=ORB.mjd+OT;
+ for(const p of O3.pl){if(p.a*k<3&&p.nm!=='emb')continue;line(p.orbit,mut,1,null,.45);if(p.a*k>5)dot(posAt(planetEl(p.nm,mjd),mjd),3,p.c,p.lab)}
+ // candidate orbit: solid above the ecliptic, dashed below
+ let seg=[O3.orbit[0]],up=O3.orbit[0][2]>=0;for(let i=1;i<O3.orbit.length;i++){const v=O3.orbit[i],u=v[2]>=0;seg.push(v);if(u!==up||i==O3.orbit.length-1){line(seg,acc,1.8,up?null:[5,4]);seg=[v];up=u}}
+ dot(O3.q,2.5,acc,'q');dot([0,0,0],4.5,'#f5b301');
+ const c=posAt(O3.el,mjd),col=COLORS[ORB.status]||acc;line([c,[c[0],c[1],0]],col,1,[2,2],.8);dot([c[0],c[1],0],1.8,col);dot(c,5,col,ORB.cid,true);
+ // scale bar and orientation readout
+ const bar=niceBar(O3.R/OV.zoom);g.strokeStyle=mut;g.lineWidth=1.2;g.beginPath();g.moveTo(10,H-12);g.lineTo(10+bar*k,H-12);g.stroke();g.fillStyle=mut;g.font='11px system-ui';g.fillText(bar+' au',10,H-17);
+ g.textAlign='right';g.fillText(`tilt ${Math.round(OV.el)}° · azimuth ${Math.round(((OV.az%360)+360)%360)}°`,W-8,H-8);g.font='600 12px system-ui';g.fillStyle=fg;g.fillText(mjdUT(mjd),W-8,18);g.textAlign='left';
+ const rn=Math.hypot(...c),be=Math.asin(c[2]/rn)/D2R,la=(Math.atan2(c[1],c[0])/D2R+360)%360,yr=OT/365.25;
+ const op=$('#orbpos');if(op)op.textContent=`Position at ${mjdUT(mjd)}${OT?` (${yr>=0?'+':''}${Math.abs(yr)<2?(OT>=0?'+':'')+Math.round(OT)+' d':yr.toFixed(1)+' yr'} from the night of ${ORB.date})`:''}: r = ${rn.toFixed(2)} au, λ = ${la.toFixed(1)}°, β = ${be>=0?'+':''}${be.toFixed(1)}°`;
+ const sl=$('#orbsl'),di=$('#orbdate');if(sl&&document.activeElement!==sl)sl.value=OT;if(di&&document.activeElement!==di)di.value=mjdISO(mjd)}
+function orbSetT(t){const half=O3.P*365.25/2;OT=Math.max(-half,Math.min(half,t));orbRender()}
+function orbPlay(){const btn=$('#orbplay');if(OPLAY){cancelAnimationFrame(OPLAY);OPLAY=null;if(btn)btn.textContent='▶';return}
+ if(btn)btn.textContent='❚❚';const half=O3.P*365.25/2,speed=2*half/30;let last=null;
+ const step=ts=>{if(!$('#orbcv')){OPLAY=null;return}if(last!=null){let t=OT+speed*(ts-last)/1000;if(t>half)t=-half;OT=t;orbRender()}last=ts;OPLAY=requestAnimationFrame(step)};OPLAY=requestAnimationFrame(step)}
+function orbView(v){const n=O3?O3.el.node:0;Object.assign(OV,{top:{az:0,el:90},edge:{az:n-90,el:0},oblique:{az:-35,el:28}}[v]||{},{px:0,py:0});if(v==='fit')Object.assign(OV,{zoom:1,px:0,py:0});orbRender()}
+function orbZoom(f,mx,my){const cv=$('#orbcv');if(!cv)return;const W=cv.clientWidth,H=cv.clientHeight;mx=mx??W/2;my=my??H/2;const z=Math.min(200,Math.max(0.1,OV.zoom*f)),r=z/OV.zoom;
+ OV.px=(mx-W/2)-(mx-W/2-OV.px)*r;OV.py=(my-H/2)-(my-H/2-OV.py)*r;OV.zoom=z;orbRender()}
+function orbBind(){const cv=$('#orbcv');if(!cv)return;let drag=null,pinch=null;
+ cv.oncontextmenu=e=>e.preventDefault();
+ cv.onpointerdown=e=>{cv.setPointerCapture(e.pointerId);drag={x:e.clientX,y:e.clientY,pan:e.shiftKey||e.button===2,id:e.pointerId}};
+ cv.onpointermove=e=>{if(!drag||pinch||e.pointerId!==drag.id)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;drag.x=e.clientX;drag.y=e.clientY;
+  if(drag.pan){OV.px+=dx;OV.py+=dy}else{OV.az-=dx*0.4;OV.el=Math.max(-90,Math.min(90,OV.el+dy*0.4))}orbRender()};
+ cv.onpointerup=cv.onpointercancel=()=>{drag=null};
+ cv.addEventListener('wheel',e=>{e.preventDefault();const r=cv.getBoundingClientRect();orbZoom(e.deltaY<0?1.15:1/1.15,e.clientX-r.left,e.clientY-r.top)},{passive:false});
+ cv.addEventListener('touchstart',e=>{if(e.touches.length===2){const d=Math.hypot(e.touches[0].clientX-e.touches[1].clientX,e.touches[0].clientY-e.touches[1].clientY);pinch={d};drag=null}},{passive:true});
+ cv.addEventListener('touchmove',e=>{if(pinch&&e.touches.length===2){e.preventDefault();const d=Math.hypot(e.touches[0].clientX-e.touches[1].clientX,e.touches[0].clientY-e.touches[1].clientY);orbZoom(d/pinch.d);pinch.d=d}},{passive:false});
+ cv.addEventListener('touchend',()=>{pinch=null});
+ cv.ondblclick=()=>{OV={az:0,el:90,zoom:1,px:0,py:0};orbRender()}}
+function orbFull(){const w=$('#orbwrap3');if(!w)return;if(document.fullscreenElement||document.webkitFullscreenElement){(document.exitFullscreen||document.webkitExitFullscreen).call(document)}
+ else (w.requestFullscreen||w.webkitRequestFullscreen).call(w)}
+document.addEventListener('fullscreenchange',()=>setTimeout(orbRender,50));document.addEventListener('webkitfullscreenchange',()=>setTimeout(orbRender,50));window.addEventListener('resize',()=>orbRender());
+function drawOrbit(){const box=$('#orbbox');if(!box||!ORB)return;O3=orbSetup();
+ if(!O3){box.innerHTML='<div class="small mut">No bound orbit to draw.</div>';return}
+ const o=O3.o;
+ box.innerHTML=`<div id="orbwrap3" class="orb3"><div class="orbbar"><button class="ghost zb" onclick="orbZoom(1/1.4)" title="zoom out">−</button><button class="ghost zb" onclick="orbZoom(1.4)" title="zoom in">+</button>
+ <button class="ghost zb" onclick="orbView('fit')">fit</button><span class="sep"></span><button class="ghost zb" onclick="orbView('top')">Top</button><button class="ghost zb" onclick="orbView('edge')" title="looking along the line of nodes">Edge-on</button><button class="ghost zb" onclick="orbView('oblique')">Oblique</button>
+ <span class="spacer"></span><button class="ghost zb" onclick="orbFull()" title="fullscreen">⛶</button></div>
+ <canvas id="orbcv"></canvas>
+ <div class="orbtime"><button class="ghost zb" id="orbplay" onclick="orbPlay()" title="animate">▶</button>
+ <input type="range" id="orbsl" min="${-O3.P*365.25/2}" max="${O3.P*365.25/2}" step="${O3.P*365.25/2000}" value="0" title="date: one orbital period centred on the selected night">
+ <input type="date" id="orbdate" title="pick a date"><button class="ghost zb" onclick="orbSetT(0)" title="back to the selected night">night</button>
+ <span class="mut small">±${Math.round(O3.P/2)} yr</span></div>
+ <div id="orbpos" class="small" style="margin:0 0 4px"></div>
+ <div class="small mut orbhint">Drag to rotate · scroll or pinch to zoom · shift-drag or right-drag to pan · double-click to reset. Orbit solid above the ecliptic, dashed below; q = perihelion; dotted line drops to the ecliptic; shaded ring = Kuiper belt (30–50 au); ♈︎ = vernal equinox.</div></div>
+ <div class="small" style="margin-top:6px">a = ${f(o.a,1)} au · e = ${f(o.e,3)} · i = ${f(o.i,1)}° · Ω = ${f(o.node,1)}° · ω = ${f(o.argperi,1)}° · q = ${f(o.q,1)} au · Q = ${f(O3.Q,1)} au · P ≈ ${Math.round(Math.pow(o.a,1.5))} yr<br>
+ Two-body drawing from the fitted osculating elements, planets from JPL mean elements: positions decades away from now are indicative only.</div>`;
+ orbBind();$('#orbsl').oninput=e=>orbSetT(+e.target.value);$('#orbdate').onchange=e=>{if(e.target.value)orbSetT(isoMJD(e.target.value)-ORB.mjd+0.25)};
+ if(OPLAY){cancelAnimationFrame(OPLAY);OPLAY=null}if(OCID!==ORB.cid){OT=0;OCID=ORB.cid}OT=Math.max(-O3.P*365.25/2,Math.min(O3.P*365.25/2,OT));requestAnimationFrame(orbRender)}
 function chartSVG(c){if(!c)return'';const W=560,H=150,L=28,B=18,n=c.t.length,X=i=>L+(W-L-6)*i/(n-1),Y=a=>6+(H-B-6)*(1-Math.max(0,a)/90);
  let s=`<svg viewBox="0 0 ${W} ${H}" style="width:100%">`;
  let i0=-1;for(let i=0;i<=n;i++){const d=i<n&&c.sun[i]<-18;if(d&&i0<0)i0=i;if(!d&&i0>=0){s+=`<rect x="${X(i0)}" y="6" width="${X(i-1)-X(i0)}" height="${H-B-6}" fill="currentColor" opacity=".08"/>`;i0=-1}}
@@ -3016,7 +3130,9 @@ async function openCand(cid){
  $('#drawer').classList.add('open');$('#dcontent').innerHTML='<span class="spin"></span>Loading '+esc(cid)+'…';
  const my=++SEQ.cand;let d;try{d=await api('/api/cand?'+new URLSearchParams({id:cid,site:$('#station').value,date:$('#date').value}))}catch(e){if(my===SEQ.cand)$('#dcontent').textContent=e.message;return}
  if(my!==SEQ.cand)return;
- if(SEL!=cid)return;DETAIL=d;const o=d.orbit||{};const row=PLAN&&PLAN.rows.find(r=>r.cid==cid)||{};
+ if(SEL!=cid)return;DETAIL=d;const o=d.orbit||{};
+ {const ds=(d.night&&d.night.date)||$('#date').value||new Date().toISOString().slice(0,10);const [yy,mm,dd]=ds.split('-').map(Number);
+  ORB={o:d.orbit,cid,status:d.status,date:ds,mjd:Date.UTC(yy,mm-1,dd)/86400000+40587+1.25}}const row=PLAN&&PLAN.rows.find(r=>r.cid==cid)||{};
  const st=$('#station').value,night=(d.night&&d.night.date)||$('#date').value;
  const stns=INIT.stations.map(s=>s.code);
  let h=`<h2>${esc(cid)} ${pill(d.status)}</h2><div class="small mut">${esc(INIT.status_help[d.status]||'')}${d.nights.length?' ('+d.nights.map(esc).join(', ')+')':''}</div>
@@ -3027,17 +3143,20 @@ async function openCand(cid){
  <div>Best (UT)<b>${row.observable?esc(row.best_ut)+' · '+f(row.maxalt,0)+'°':'–'}</b></div><div>1σ ellipse<b>${sg(row.smaj)}″ × ${sg(row.smin)}″ @${f(row.unc_pa,0)}°</b></div><div>Motion<b>${f(row.rate,2)}″/h @${f(row.rate_pa,0)}°</b></div>
  <div>Orbit rms<b>${f(o.rms,3)}″ (${o.n_used??'–'}/${o.n_total??'–'})</b></div><div>Arc<b>${f(o.arc_yr,2)} yr</b></div><div>a / e / i<b>${f(o.a,1)} / ${f(o.e,3)} / ${f(o.i,1)}°</b></div></div>
  ${chartSVG(d.chart)}
+ <h4>Orbit</h4><div id="orbbox"></div>
  <div class="rw"><h4>Log an observation</h4><form class="log" onsubmit="submitLog(event)"><input type="hidden" name="cand" value="${esc(cid)}">
  <label>Night<input type="date" name="night" value="${esc(night)}"></label><label>Station<input name="station" value="${esc(st)}"></label>
  <label>Observer<input name="observer" value="${esc(LS.get('tt_observer')||'')}"></label>
  <label>Status<select name="status">${INIT.log_statuses.map(s=>`<option${s=='detected'?' selected':''}>${s}</option>`).join('')}</select></label>
  <label>Mag<input name="mag"></label><label>Limiting mag<input name="lim"></label><label class="wide">Notes<input name="notes"></label><button class="pri">Add log entry</button></form></div>`;
  h+=`<h4>Recovery log</h4>`+(d.log.length?`<table class="small"><tr><th>Night</th><th>Stn</th><th>Observer</th><th>Status</th><th>Mag</th><th>Notes</th><th></th></tr>`+d.log.map(L=>`<tr><td>${esc(L.night)}</td><td>${esc(L.station)}</td><td>${esc(L.observer||'')}</td><td>${esc(L.status)}</td><td>${f(L.mag,2)}</td><td style="white-space:normal">${esc(L.notes||'')}${L.tracklet?`<details><summary class="small">MPC tracklet · ${L.n_obs||0} position${L.n_obs==1?'':'s'}</summary><pre>${esc(L.tracklet)}</pre></details>`:''}</td><td style="white-space:nowrap"><button class="ghost rw" style="padding:1px 6px" title="edit this entry or its tracklet" onclick="openLogEdit('${esc(L.uuid)}')">edit</button> <button class="ghost rw" style="padding:1px 6px" title="delete" onclick="delLog('${esc(L.uuid)}')">✕</button></td></tr>`).join('')+'</table>':'<div class="mut small">No entries yet.</div>');
- if(d.eph)h+=`<h4>Ephemeris tonight from ${esc(st)} (J2000)</h4><div style="overflow-x:auto"><table class="small"><tr><th>UT</th><th>RA</th><th>Dec</th><th class="num">Alt</th><th class="num">V</th><th class="num">″/h</th><th class="num">PA</th><th class="num">1σ″</th></tr>`+
-  d.eph.map(e=>`<tr style="${e.alt<(d.chart?d.chart.min_alt:0)?'opacity:.5':''}"><td>${e.ut}</td><td>${e.ra}</td><td>${e.dec}</td><td class="num">${f(e.alt,0)}°</td><td class="num">${f(e.V)}</td><td class="num">${f(e.rate,2)}</td><td class="num">${f(e.pa,0)}</td><td class="num">${sg(e.smaj)}</td></tr>`).join('')+'</table></div>';
+ if(d.eph)h+=`<h4>Ephemeris tonight from ${esc(st)} (J2000)</h4><div style="overflow-x:auto"><table class="small"><tr><th>UT</th><th>RA</th><th>Dec</th><th class="num">Alt</th><th class="num">V</th><th class="num">″/h</th><th class="num">PA</th><th class="num">1σ″</th>
+  <th class="num" title="Sun altitude">☉ alt</th><th class="num" title="Solar elongation of the candidate">☉ elong</th><th class="num" title="Moon altitude (topocentric)">☾ alt</th><th class="num" title="Angular distance Moon–candidate">☾ dist</th><th class="num" title="Moon illuminated fraction">☾ lit</th></tr>`+
+  d.eph.map(e=>`<tr style="${e.alt<(d.chart?d.chart.min_alt:0)?'opacity:.5':''}"><td>${e.ut}</td><td>${e.ra}</td><td>${e.dec}</td><td class="num">${f(e.alt,0)}°</td><td class="num">${f(e.V)}</td><td class="num">${f(e.rate,2)}</td><td class="num">${f(e.pa,0)}</td><td class="num">${sg(e.smaj)}</td>
+  <td class="num">${f(e.sun_alt,0)}°</td><td class="num">${f(e.elong,0)}°</td><td class="num">${f(e.moon_alt,0)}°</td><td class="num${e.moon_alt>0&&e.moon_sep<30?' warn':''}">${f(e.moon_sep,0)}°</td><td class="num">${e.moon_illum==null?'–':Math.round(100*e.moon_illum)+'%'}</td></tr>`).join('')+'</table></div>';
  if(d.net_obs.length)h+=`<h4>Network astrometry</h4><table class="small"><tr><th>obsTime</th><th>Stn</th><th>RA</th><th>Dec</th><th>mag</th><th>fit</th></tr>`+d.net_obs.map(x=>`<tr><td>${esc(x.obs_time)}</td><td>${esc(x.stn)}</td><td>${x.ra}</td><td>${x.dec}</td><td>${f(x.mag,2)}${esc(x.band||'')}</td><td>${x.fit}</td></tr>`).join('')+'</table>';
  h+=RO?`<p class="small">Download all astrometry: <a href="#" onclick="dlPSV('${esc(cid)}');return false">ADES PSV</a></p>`:`<p class="small">Download all astrometry: <a href="/obs/${encodeURIComponent(cid)}.psv" target="_blank">ADES PSV</a> · <a href="/obs/${encodeURIComponent(cid)}.mpc" target="_blank">MPC 80-col</a> · <a href="/ephem?cand=${encodeURIComponent(cid)}&site=${encodeURIComponent(st)}&days=30" target="_blank">30-day ephemeris</a></p>`;
- $('#dcontent').innerHTML=h}
+ $('#dcontent').innerHTML=h;drawOrbit()}
 async function submitLog(ev){ev.preventDefault();const b=Object.fromEntries(new FormData(ev.target));LS.set('tt_observer',b.observer||'');
  try{await api('/api/log',b);toast('Logged '+b.cand+' — '+b.status);await refresh()}catch(e){toast(e.message,true)}}
 async function delLog(uuid){const L=(DETAIL&&DETAIL.log.find(x=>x.uuid==uuid))||{};const n=L.n_obs||0;
@@ -3360,13 +3479,19 @@ def write_ephem(out, cid, orb, site, mjds):
               f"fitted {orb['fitted_at']} ({ephemeris_backend()})\n")
     alt = np.array([site.altitude([e["ra"][k]], [e["dec"][k]], [mjds[k]])[0, 0] for k in range(len(mjds))]) \
         if not site.geocentric else np.full(len(mjds), np.nan)
+    sm = sun_moon(site, mjds, e["ra"], e["dec"])
     rows = []
     for k in range(len(mjds)):
         rows.append([mjd_to_iso(mjds[k], 0, " ", False)[:16], ra_hms(e["ra"][k], 2), dec_dms(e["dec"][k], 1),
-                     fmt(e["V"][k], "{:.1f}"), f"{e['delta'][k]:.3f}", f"{e['r'][k]:.3f}", f"{e['elong'][k]:.0f}",
+                     fmt(e["V"][k], "{:.1f}"), f"{e['delta'][k]:.3f}", f"{e['r'][k]:.3f}",
                      fmt(alt[k], "{:.0f}"), f"{e['rate'][k]:.2f}", f"{e['rate_pa'][k]:.0f}",
-                     fmt(e["smaj"][k], "{:.2f}"), fmt(e["smin"][k], "{:.2f}"), fmt(e["unc_pa"][k], "{:.0f}")])
-    print_table(["UTC", "RA", "Dec", "V", "Delta", "r", "Elong", "Alt", "\"/h", "PA", "1σmaj\"", "1σmin\"", "PAunc"], rows, out)
+                     fmt(e["smaj"][k], "{:.2f}"), fmt(e["smin"][k], "{:.2f}"), fmt(e["unc_pa"][k], "{:.0f}"),
+                     fmt(float(sm["sun_alt"][k]), "{:.0f}"), f"{e['elong'][k]:.0f}", fmt(float(sm["moon_alt"][k]), "{:.0f}"),
+                     f"{sm['moon_sep'][k]:.0f}", f"{100 * sm['moon_illum'][k]:.0f}"])
+    out.write("# Alt: candidate altitude; SunAlt/MoonAlt: altitudes (topocentric Moon); SunEl: solar elongation; "
+              "MoonDist: Moon-candidate distance (deg); Moon%: illuminated fraction\n")
+    print_table(["UTC", "RA", "Dec", "V", "Delta", "r", "Alt", "\"/h", "PA", "1σmaj\"", "1σmin\"", "PAunc",
+                 "SunAlt", "SunEl", "MoonAlt", "MoonDist", "Moon%"], rows, out)
 
 
 def open_db(args):

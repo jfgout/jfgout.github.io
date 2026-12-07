@@ -2831,6 +2831,7 @@ def cand_night(db, orb, site, date, ni=None):
             alts = [site.altitude([e["ra"][k]], [e["dec"][k]], [ts[k]])[0, 0] for k in range(len(ts))]
             sm = sun_moon(site, ts, e["ra"], e["dec"])
             out["eph"] = [dict(ut=hm(ts[k]), ra=ra_hms(e["ra"][k], 1), dec=dec_dms(e["dec"][k], 0),
+                               ra_deg=round(float(e["ra"][k]), 6), dec_deg=round(float(e["dec"][k]), 6),
                                alt=round(float(alts[k]), 1), V=e["V"][k], rate=e["rate"][k], pa=e["rate_pa"][k],
                                smaj=e["smaj"][k], smin=e["smin"][k], unc_pa=e["unc_pa"][k],
                                sun_alt=round(float(sm["sun_alt"][k]), 1), elong=round(float(e["elong"][k]), 1),
@@ -2907,7 +2908,22 @@ def _round_floats(o, nd=4):
     return o
 
 
-def build_static_app(db, codes, date_arg=None, nights=1, window=30, plan_fn=None, progress=print):
+REPORT_FILTERS = dict(vmax=22.7, hmin=1.5, smax=600.0, hmode="tonight")   # slider defaults of the static report
+
+
+def parse_angle_arcsec(s):
+    """'10\'' -> 600, '30"' -> 30, '1.5d' -> 5400, '600' -> 600 (arcsec); None/'any' -> None."""
+    if s is None or str(s).strip().lower() in ("", "any", "none"):
+        return None
+    t = str(s).strip().replace("′", "'").replace("″", '"')
+    m = re.fullmatch(r"([\d.]+)\s*('|\"|d|deg|arcmin|arcsec|m|s)?", t)
+    if not m:
+        raise ValueError(f"cannot read angle '{s}' (examples: 10' , 30\" , 600)")
+    v, u = float(m.group(1)), m.group(2) or '"'
+    return v * {"'": 60, "arcmin": 60, "m": 60, '"': 1, "arcsec": 1, "s": 1, "d": 3600, "deg": 3600}[u]
+
+
+def build_static_app(db, codes, date_arg=None, nights=1, window=30, plan_fn=None, progress=print, filters=None):
     """The graphical interface as one self-contained, read-only HTML file: all data for the chosen
     stations and nights is embedded, so it works offline with the same filters, tabs and panels."""
     status = candidate_status(db)
@@ -2921,6 +2937,7 @@ def build_static_app(db, codes, date_arg=None, nights=1, window=30, plan_fn=None
     keep = {c for c, _ in sites}
     init["stations"] = [s for s in init["stations"] if s["code"] in keep]
     data = dict(generated=utc_iso_now(), dates=[d.isoformat() for d in dates], default_date=dates[0].isoformat(),
+                filters=dict(REPORT_FILTERS, **(filters or {})),
                 init=init, progress=progress_api(db), plans={}, promising={}, sky={}, nightdata={}, cands={}, psv={})
     orbits = {o["cand_id"]: o for o in db.orbits()}
     for d in dates:
@@ -3150,10 +3167,13 @@ async function init(){
  $('#prev').onclick=()=>step(-1);$('#next').onclick=()=>step(1);
  document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>setView(t.dataset.v));
  $('#hmode').options[1].text='next '+INIT.window_days+' nights';
- {const fv=LS.get('tt_fv'),fh=LS.get('tt_fh'),fs=LS.get('tt_fs'),hmd=LS.get('tt_hmode');if(fv)FV=+fv;if(fh)FH=+fh;if(fs)FS=+fs;if(hmd)$('#hmode').value=hmd}
+ const repDefaults=()=>{const F=S.filters||{};FV=F.vmax??null;FH=F.hmin??0;FS=F.smax??null;$('#hmode').value=F.hmode||'tonight'};
+ if(RO&&S.filters)repDefaults();   // a report always opens with its own slider settings
+ else{const fv=LS.get('tt_fv'),fh=LS.get('tt_fh'),fs=LS.get('tt_fs'),hmd=LS.get('tt_hmode');if(fv)FV=+fv;if(fh)FH=+fh;if(fs)FS=+fs;if(hmd)$('#hmode').value=hmd}
  $('#vmax').oninput=onSlide;$('#hmin').oninput=onSlide;$('#smax').oninput=onSlide;
  $('#hmode').onchange=()=>{LS.set('tt_hmode',$('#hmode').value);FH=0;sliderRanges();onSlide()};
- $('#freset').onclick=()=>{FV=null;FH=0;FS=null;sliderRanges();onSlide()};
+ $('#freset').onclick=()=>{if(RO&&S.filters)repDefaults();else{FV=null;FH=0;FS=null}sliderRanges();onSlide()};
+ if(RO&&S.filters)$('#freset').title='back to the settings this report was made with';
  $('#showall').addEventListener('change',fLabels);
  if(RO){document.body.classList.add('ro');$('#robanner').innerHTML=`Read-only snapshot generated ${esc(S.generated.replace('T',' ').replace('Z',' UTC'))} · night${S.dates.length>1?'s':''} ${esc(S.dates[0])}${S.dates.length>1?' to '+esc(S.dates[S.dates.length-1]):''} · open <code>python tnotrack.py gui</code> to log observations or change assignments`;
   $('#date').min=S.dates[0];$('#date').max=S.dates[S.dates.length-1];$('#date').value=S.default_date;
@@ -3216,9 +3236,9 @@ const t2s=t=>Math.pow(10,Math.log10(SLO)+(t/1000)*(Math.log10(SHI)-Math.log10(SL
 const fmtS=v=>v<1?v.toFixed(2)+'″':v<10?v.toFixed(1)+'″':v<60?v.toFixed(0)+'″':(v/60).toFixed(1)+'′';
 function sliderRanges(){if(!PLAN)return;const rows=PLAN.rows.filter(r=>!r.error);
  const vs=rows.map(r=>r.V).filter(v=>v!=null);if(vs.length){const vm=$('#vmax');VDMAX=Math.ceil(Math.max(...vs)*10)/10;
-  const hi=Math.min(VCAP,VDMAX),lo=Math.min(Math.floor(Math.min(...vs)*10)/10,hi-0.1);vm.min=lo.toFixed(1);vm.max=hi.toFixed(1);
-  if(FV!=null&&FV>=hi)FV=(VDMAX>hi)?hi:null;if(FV==null&&VDMAX>hi)FV=hi;vm.value=FV==null?vm.max:Math.max(lo,FV)}
- const ss=rows.map(r=>r.smaj).filter(v=>v!=null&&v>0);if(ss.length){SLO=Math.max(0.01,Math.min(...ss)*0.95);SHI=Math.max(SLO*1.5,Math.max(...ss)*1.05);
+  const hi=Math.min(VCAP,Math.max(VDMAX,FV??0)),lo=Math.min(Math.floor(Math.min(...vs)*10)/10,hi-0.1);vm.min=lo.toFixed(1);vm.max=hi.toFixed(1);
+  if(FV!=null&&FV>hi)FV=hi;if(FV==null&&VDMAX>hi)FV=hi;vm.value=FV==null?vm.max:Math.max(lo,FV)}
+ const ss=rows.map(r=>r.smaj).filter(v=>v!=null&&v>0);if(ss.length){SLO=Math.max(0.01,Math.min(...ss)*0.95);SHI=Math.max(SLO*1.5,Math.max(...ss)*1.05,FS!=null?FS*1.05:0);
   if(FS!=null&&FS>=SHI)FS=null;$('#smax').value=FS==null?1000:Math.max(0,s2t(FS))}
  const win=$('#hmode').value=='win',hm=$('#hmin');const hmax=Math.max(1,Math.ceil(Math.max(0,...rows.map(hoursOf))));
  hm.step=win?1:0.25;hm.max=hmax;if(FH>hmax)FH=hmax;hm.value=FH;fLabels()}
@@ -3390,6 +3410,39 @@ function sunL(h){const P=[[-18,0],[-12,.16],[-6,.38],[0,.66],[0.01,.9],[6,1]];if
  for(let i=1;i<P.length;i++)if(h<=P[i][0]){const [a,la]=P[i-1],[b,lb]=P[i];return la+(lb-la)*(h-a)/(b-a)}return 1}
 const moonL=dm=>dm>0?0.62*Math.sqrt(Math.min(dm,3.5)/3.5):0;
 const grey=L=>{const v=Math.round(255*Math.min(1,Math.max(0,L)));return `rgb(${v},${v},${v})`};
+// Aladin Lite at a predicted position. The link opens a small page that loads Aladin Lite through its API and centres it with
+// gotoRaDec() in decimal degrees (no text parsing), with a 3-sigma circle; the plain URL is kept as a fallback.
+const ALADIN='https://aladin.cds.unistra.fr/AladinLite/',ALADIN_JS='https://aladin.cds.unistra.fr/AladinLite/api/v3/latest/aladin.js',ALADIN_SURVEY='P/DSS2/color';
+function sexa2deg(s,hours){const t=String(s).trim(),sg=t.startsWith('-')?-1:1,p=t.replace(/^[+-]/,'').split(/[\s:]+/).map(Number);return sg*(p[0]+(p[1]||0)/60+(p[2]||0)/3600)*(hours?15:1)}
+function ephDeg(e){return [e.ra_deg??sexa2deg(e.ra,true),e.dec_deg??sexa2deg(e.dec,false)]}
+function aladinFov(smaj,stn){const S=(INIT.stations||[]).find(x=>x.code==stn)||{},fovA=(S.fov_arcmin||20)*1.5/60;return Math.min(3,Math.max(0.05,fovA,smaj?6*smaj/3600*1.2:0))}
+function aladinDirect(e,stn){const [ra,dec]=ephDeg(e);
+ return ALADIN+'?target='+encodeURIComponent(ra.toFixed(5)+' '+(dec<0?'-':'+')+Math.abs(dec).toFixed(5))+'&fov='+aladinFov(e.smaj,stn).toFixed(3)+'&survey='+encodeURIComponent(ALADIN_SURVEY)}
+function openAladin(ev,i){const e=DETAIL&&DETAIL.eph&&DETAIL.eph[i];if(!e)return true;const st=$('#station').value,[ra,dec]=ephDeg(e),fov=aladinFov(e.smaj,st),r3=3*(e.smaj||0);
+ const w=window.open('','_blank');if(!w)return true;            // pop-up blocked: follow the plain link instead
+ const night=(DETAIL.night&&DETAIL.night.date)||'';
+ const html=`<!DOCTYPE html><html><head><meta charset="utf-8"><title>${esc(DETAIL.cid)} ${esc(e.ut)} UT - Aladin Lite</title>
+<style>html,body{margin:0;height:100%;font:13px system-ui,sans-serif;background:#000}#hd{position:absolute;top:0;left:0;right:0;height:36px;display:flex;align-items:center;gap:14px;padding:0 12px;background:#15171a;color:#e6e7e9}
+#hd a{color:#8ab4ff}#al{position:absolute;top:36px;bottom:0;left:0;right:0}#msg{color:#bbb;padding:20px}</style></head><body>
+<div id="hd"><b>${esc(DETAIL.cid)}</b><span>night of ${esc(night)}, ${esc(e.ut)} UT · RA ${esc(e.ra)} Dec ${esc(e.dec)} (${ra.toFixed(5)}°, ${dec>=0?'+':''}${dec.toFixed(5)}°) · V ${e.V!=null?e.V.toFixed(1):'–'} · 1σ ${e.smaj!=null?e.smaj.toFixed(1):'–'}″${r3>2?' · red circle = 3σ':''} · cross = prediction (gap ±2″, zoom in)</span>
+<a href="${aladinDirect(e,st)}">plain Aladin Lite link</a></div><div id="al"><div id="msg">Loading Aladin Lite…</div></div>
+<script>
+(function(){var RA=${ra},DEC=${dec},FOV=${fov},R3=${r3},sc=document.createElement('script');
+ function fail(){document.getElementById('msg').textContent='Could not load Aladin Lite (no connection?). Try the plain link above.'}
+ sc.src='${ALADIN_JS}';sc.charset='utf-8';sc.onerror=fail;sc.onload=function(){if(!window.A)return fail();start()};document.head.appendChild(sc);
+ function start(){A.init.then(function(){document.getElementById('al').innerHTML='';
+  var a=A.aladin('#al',{survey:'${ALADIN_SURVEY}',fov:FOV,target:RA.toFixed(6)+' '+(DEC>=0?'+':'')+DEC.toFixed(6),cooFrame:'ICRSd',showReticle:false});
+  a.gotoRaDec(RA,DEC);a.setFov(FOV);
+  try{var ov=A.graphicOverlay({color:'#ff3b3b',lineWidth:2});a.addOverlay(ov);
+   var cd=Math.cos(DEC*Math.PI/180),as=1/3600;
+   function ticks(g,L){ov.add(A.polyline([[RA-L/cd,DEC],[RA-g/cd,DEC]]));ov.add(A.polyline([[RA+g/cd,DEC],[RA+L/cd,DEC]]));
+    ov.add(A.polyline([[RA,DEC-L],[RA,DEC-g]]));ov.add(A.polyline([[RA,DEC+g],[RA,DEC+L]]))}
+   ticks(2*as,8*as);                                            // fine cross: gap +-2", for zoomed-in checks
+   var g2=Math.max(FOV/60,R3*as*1.15,20*as);ticks(g2,g2*2.2);   // finder ticks, clear of the target and the 3-sigma circle
+   if(R3>2)ov.add(A.circle(RA,DEC,R3/3600));}catch(err){console.warn(err)}
+ })}})();
+<\/script></body></html>`;
+ w.document.open();w.document.write(html);w.document.close();return false}
 function chartSVG(c){if(!c)return'';const W=620,H=190,L=30,T=16,B=18,R=6,n=c.t.length,pw=W-L-R,ph=H-T-B,X=i=>L+pw*i/(n-1),Y=a=>T+ph*(1-Math.max(0,a)/90);
  const dm=c.dm||c.t.map(()=>0);
  let s=`<svg viewBox="0 0 ${W} ${H}" style="width:100%">`;
@@ -3444,9 +3497,9 @@ async function openCand(cid){
  <label>Mag<input name="mag"></label><label>Limiting mag<input name="lim"></label><label class="wide">Notes<input name="notes"></label><button class="pri">Add log entry</button></form></div>`;
  h+=`<h4>Recovery log</h4>`+(d.log.length?`<table class="small"><tr><th>Night</th><th>Stn</th><th>Observer</th><th>Status</th><th>Mag</th><th>Notes</th><th></th></tr>`+d.log.map(L=>`<tr><td>${esc(L.night)}</td><td>${esc(L.station)}</td><td>${esc(L.observer||'')}</td><td>${esc(L.status)}</td><td>${f(L.mag,2)}</td><td style="white-space:normal">${esc(L.notes||'')}${L.wamo?`<div class="small" style="margin-top:2px">MPC: ${wbadge2(L.wamo)} ${esc(L.wamo.summary)} <span class="mut">(${esc((L.wamo.queried_at||'').slice(0,10))})</span></div>`:''}${L.tracklet?`<details><summary class="small">MPC tracklet · ${L.n_obs||0} position${L.n_obs==1?'':'s'}</summary><pre>${esc(L.tracklet)}</pre></details>`:''}</td><td style="white-space:nowrap"><button class="ghost rw" style="padding:1px 6px" title="edit this entry or its tracklet" onclick="openLogEdit('${esc(L.uuid)}')">edit</button> <button class="ghost rw" style="padding:1px 6px" title="delete" onclick="delLog('${esc(L.uuid)}')">✕</button></td></tr>`).join('')+'</table>':'<div class="mut small">No entries yet.</div>');
  if(d.eph)h+=`<h4>Ephemeris tonight from ${esc(st)} (J2000)</h4><div style="overflow-x:auto"><table class="small"><tr><th>UT</th><th>RA</th><th>Dec</th><th class="num">Alt</th><th class="num">V</th><th class="num">″/h</th><th class="num">PA</th><th class="num">1σ″</th>
-  <th class="num" title="Sun altitude">☉ alt</th><th class="num" title="Solar elongation of the candidate">☉ elong</th><th class="num" title="Moon altitude (topocentric)">☾ alt</th><th class="num" title="Angular distance Moon–candidate">☾ dist</th><th class="num" title="Moon illuminated fraction">☾ lit</th></tr>`+
-  d.eph.map(e=>`<tr style="${e.alt<(d.chart?d.chart.min_alt:0)?'opacity:.5':''}"><td>${e.ut}</td><td>${e.ra}</td><td>${e.dec}</td><td class="num">${f(e.alt,0)}°</td><td class="num">${f(e.V)}</td><td class="num">${f(e.rate,2)}</td><td class="num">${f(e.pa,0)}</td><td class="num">${sg(e.smaj)}</td>
-  <td class="num">${f(e.sun_alt,0)}°</td><td class="num">${f(e.elong,0)}°</td><td class="num">${f(e.moon_alt,0)}°</td><td class="num${e.moon_alt>0&&e.moon_sep<30?' warn':''}">${f(e.moon_sep,0)}°</td><td class="num">${e.moon_illum==null?'–':Math.round(100*e.moon_illum)+'%'}</td></tr>`).join('')+'</table></div>';
+  <th class="num" title="Sun altitude">☉ alt</th><th class="num" title="Solar elongation of the candidate">☉ elong</th><th class="num" title="Moon altitude (topocentric)">☾ alt</th><th class="num" title="Angular distance Moon–candidate">☾ dist</th><th class="num" title="Moon illuminated fraction">☾ lit</th><th title="open the predicted position in Aladin Lite (DSS2 colour)"></th></tr>`+
+  d.eph.map((e,i)=>`<tr style="${e.alt<(d.chart?d.chart.min_alt:0)?'opacity:.5':''}"><td>${e.ut}</td><td>${e.ra}</td><td>${e.dec}</td><td class="num">${f(e.alt,0)}°</td><td class="num">${f(e.V)}</td><td class="num">${f(e.rate,2)}</td><td class="num">${f(e.pa,0)}</td><td class="num">${sg(e.smaj)}</td>
+  <td class="num">${f(e.sun_alt,0)}°</td><td class="num">${f(e.elong,0)}°</td><td class="num">${f(e.moon_alt,0)}°</td><td class="num${e.moon_alt>0&&e.moon_sep<30?' warn':''}">${f(e.moon_sep,0)}°</td><td class="num">${e.moon_illum==null?'–':Math.round(100*e.moon_illum)+'%'}</td><td><a href="${aladinDirect(e,st)}" target="_blank" rel="noopener" onclick="return openAladin(event,${i})" title="predicted position at ${e.ut} UT in Aladin Lite">Aladin</a></td></tr>`).join('')+'</table></div>';
  if(d.net_obs.length)h+=`<h4>Network astrometry</h4><table class="small"><tr><th>obsTime</th><th>Stn</th><th>RA</th><th>Dec</th><th>mag</th><th>fit</th></tr>`+d.net_obs.map(x=>`<tr><td>${esc(x.obs_time)}</td><td>${esc(x.stn)}</td><td>${x.ra}</td><td>${x.dec}</td><td>${f(x.mag,2)}${esc(x.band||'')}</td><td>${x.fit}</td></tr>`).join('')+'</table>';
  h+=RO?`<p class="small">Download all astrometry: <a href="#" onclick="dlPSV('${esc(cid)}');return false">ADES PSV</a></p>`:`<p class="small">Download all astrometry: <a href="/obs/${encodeURIComponent(cid)}.psv" target="_blank">ADES PSV</a> · <a href="/obs/${encodeURIComponent(cid)}.mpc" target="_blank">MPC 80-col</a> · <a href="/ephem?cand=${encodeURIComponent(cid)}&site=${encodeURIComponent(st)}&days=30" target="_blank">30-day ephemeris</a></p>`;
  $('#dcontent').innerHTML=h;drawOrbit()}
@@ -3601,7 +3654,8 @@ def serve(db, host="127.0.0.1", port=8765, open_browser=False, window_days=30):
                 if u.path == "/report.html":
                     codes = [c.strip().upper() for c in (p.get("site") or "").split(",") if c.strip()] or \
                         [r[0] for r in db.q("SELECT code FROM stations ORDER BY code")]
-                    return self._send(build_static_app(db, codes, p.get("date"), int(p.get("nights", 1)), window_days,
+                    filt = {k: (_f(p[k]) if k != "smax" else parse_angle_arcsec(p[k])) for k in ("vmax", "hmin", "smax") if k in p}
+                    return self._send(build_static_app(db, codes, p.get("date"), int(p.get("nights", 1)), window_days, filters=filt,
                                                        plan_fn=lambda c, D: get_plan(c, D), progress=None))
                 if u.path == "/classic-report.html":
                     return self._send(report_html(p))
@@ -4301,7 +4355,9 @@ def cmd_report(args):
         if not codes:
             raise SystemExit("No station configured: `station add W05 ...` (or use --classic --no-plan)")
         print(f"Building snapshot for {', '.join(codes)} ({args.nights} night{'s' if args.nights > 1 else ''}) ...")
-        page = build_static_app(db, codes, args.date, args.nights, args.window)
+        filt = dict(vmax=None if str(args.v_max).lower() in ("any", "none") else float(args.v_max),
+                    hmin=float(args.min_hours), smax=parse_angle_arcsec(args.max_sigma))
+        page = build_static_app(db, codes, args.date, args.nights, args.window, filters=filt)
         Path(args.out).write_text(page, encoding="utf-8")
         print(f"Wrote {args.out} ({len(page.encode()) / 1e6:.1f} MB): the interface, read-only, works offline")
         return
@@ -4568,6 +4624,9 @@ def build_parser():
     s.add_argument("--window", type=int, default=30, help="nights counted for the promising list (default 30)")
     s.add_argument("--nights", type=int, default=1, help="number of nights to include, starting with --date (default 1)")
     s.add_argument("--classic", action="store_true", help="the long-form report (all sections on one page, printable)")
+    s.add_argument("--v-max", default=str(REPORT_FILTERS["vmax"]), help="initial 'V ≤' slider of the report (default 22.7; 'any')")
+    s.add_argument("--min-hours", default=REPORT_FILTERS["hmin"], type=float, help="initial 'Hours ≥' slider (default 1.5, tonight)")
+    s.add_argument("--max-sigma", default="10'", help="initial 'σ ≤' slider, e.g. 10' or 30\" or 600 (arcsec); 'any' (default 10')")
     s.set_defaults(func=cmd_report)
 
     for name, fn, hlp in (("gui", cmd_gui, "graphical interface (opens in your web browser)"),

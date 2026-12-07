@@ -68,7 +68,7 @@ except Exception:  # pragma: no cover
     erfa = None
     HAVE_ERFA = False
 
-__version__ = "1.2"
+__version__ = "1.3"
 
 HF_BASE = "https://huggingface.co/datasets/huangzs/decam-tno-candidates/resolve/main"
 MPC_OBSCODES_URL = "https://minorplanetcenter.net/iau/lists/ObsCodes.html"
@@ -901,6 +901,13 @@ CREATE TABLE IF NOT EXISTS stations(
 CREATE TABLE IF NOT EXISTS obscodes(code TEXT PRIMARY KEY, lon REAL, rho_cos REAL, rho_sin REAL, name TEXT);
 CREATE TABLE IF NOT EXISTS assignments(
   cand_id TEXT, station TEXT, active INTEGER DEFAULT 1, note TEXT, updated_at TEXT, PRIMARY KEY(cand_id, station));
+CREATE TABLE IF NOT EXISTS wamo_results(
+  log_uuid TEXT, cand_id TEXT, input TEXT, obsid TEXT, obs80 TEXT, status TEXT, status_decoded TEXT,
+  iau_desig TEXT, ref TEXT, submission_id TEXT, submission_block_id TEXT, queried_at TEXT);
+CREATE INDEX IF NOT EXISTS wamo_log ON wamo_results(log_uuid);
+CREATE TABLE IF NOT EXISTS wamo_checks(
+  log_uuid TEXT PRIMARY KEY, cand_id TEXT, queried_at TEXT, state TEXT, summary TEXT, n_found INTEGER,
+  n_lines INTEGER, desig TEXT, ref TEXT);
 CREATE TABLE IF NOT EXISTS log(
   uuid TEXT PRIMARY KEY, cand_id TEXT, night TEXT, station TEXT, observer TEXT, status TEXT,
   mag REAL, lim_mag REAL, notes TEXT, created_at TEXT, updated_at TEXT);
@@ -1599,6 +1606,214 @@ def delete_log_entry(db, uid, keep_obs=False, refit=True):
 
 
 # ----------------------------------------------------------------------------
+# MPC "Where Are My Observations?" (WAMO)
+# ----------------------------------------------------------------------------
+WAMO_URL = os.environ.get("TNOTRACK_WAMO_URL", "https://data.minorplanetcenter.net/api/wamo")   # override only for testing
+WAMO_WEB = "https://minorplanetcenter.net/wamo/"
+WAMO_STATES = {"published": "#10b981", "identified": "#14b8a6", "processing": "#3b82f6", "itf": "#f59e0b",
+               "problem": "#dc2626", "not_found": "#8a8f98", "other": "#6b7280"}
+_WAMO_PROBLEMS = ("rejected", "deleted", "near-duplicate", "not_mp", "artificial")
+_WAMO_LABEL = {"itf": "in the Isolated Tracklet File (ITF)", "neocp": "on the NEOCP/PCCP", "near-duplicate": "flagged as near-duplicates",
+               "rejected": "rejected", "deleted": "deleted", "not_mp": "not a minor planet", "artificial": "suspected artificial",
+               "isolated": "unidentified isolated"}
+
+
+def wamo_http(ids, timeout=120):
+    """One WAMO API request: GET with a JSON list of identifiers in the body."""
+    req = urllib.request.Request(WAMO_URL, data=json.dumps(ids).encode("utf-8"), method="GET",
+                                 headers={"Content-Type": "application/json", "Accept": "application/json",
+                                          "User-Agent": f"tnotrack/{__version__}"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _wkey(s):
+    return re.sub(r"\s+", " ", (s or "").strip())
+
+
+def wamo_identifiers(L):
+    """Identifiers for one tracklet log entry: each 80-column line as submitted, plus 'trkSub stn'."""
+    lines = [l.rstrip() for l in (L.get("tracklet") or "").splitlines() if l.strip()]
+    ids, trk = [], set()
+    for l in lines:
+        if len(l) >= 56:
+            ids.append(l.ljust(80) if len(l) <= 80 else l)
+        l80 = l.ljust(80)
+        desig = l80[5:12].strip() or l80[0:5].strip()
+        stn = l80[77:80].strip() or (L.get("station") or "")
+        if desig and stn:
+            trk.add(f"{desig} {stn}")
+    return ids + sorted(trk), len(lines)
+
+
+def wamo_classify(rec):
+    """(category, detail) for one WAMO observation record."""
+    t = (rec.get("status_decoded") or "").strip()
+    tl = t.lower()
+    m = re.search(r"in the (\S+) processing queue", t)
+    if m:
+        return "queue", m.group(1)
+    if "publication is pending" in tl or ("identified" in tl and "pending" in tl):
+        return "identified", ""
+    if "published" in tl or (not tl and (rec.get("status") or "").strip().upper() == "P"):
+        return "published", ""
+    for key, cat in (("isolated tracklet file", "itf"), ("(itf)", "itf"), ("neocp", "neocp"), ("pccp", "neocp"),
+                     ("near-duplicate", "near-duplicate"), ("rejected", "rejected"), ("deleted", "deleted"),
+                     ("not a minor planet", "not_mp"), ("artificial", "artificial"), ("unidentified isolated", "isolated")):
+        if key in tl:
+            return cat, ""
+    return "other", t or (rec.get("status") or "?")
+
+
+def wamo_summarize(recs, n_lines):
+    cats, desigs, refs = {}, set(), set()
+    for r in recs:
+        cat, detail = wamo_classify(r)
+        cats.setdefault(cat, []).append(detail)
+        if (r.get("iau_desig") or "").strip():
+            desigs.add(r["iau_desig"].strip())
+        if cat == "published" and (r.get("ref") or "").strip():
+            refs.add(str(r["ref"]).strip())
+    n = len(recs)
+    if n == 0:
+        state = "not_found"
+    elif set(cats) == {"published"}:
+        state = "published"
+    elif any(c in cats for c in _WAMO_PROBLEMS):
+        state = "problem"
+    elif "identified" in cats or "published" in cats:
+        state = "identified"
+    elif "itf" in cats or "isolated" in cats:
+        state = "itf"
+    elif "queue" in cats or "neocp" in cats:
+        state = "processing"
+    else:
+        state = "other"
+    D = ", ".join(sorted(desigs))
+    parts = []
+    for cat in ("published", "identified", "queue", "neocp", "itf", "isolated") + _WAMO_PROBLEMS + ("other",):
+        if cat not in cats:
+            continue
+        k = len(cats[cat])
+        if cat == "published":
+            parts.append(f"{k} published" + (f" as {D}" if D else "") + (f" ({', '.join(sorted(refs))})" if refs else ""))
+        elif cat == "identified":
+            parts.append(f"{k} identified" + (f" as {D}" if D else "") + ", publication pending")
+        elif cat == "queue":
+            parts.append(f"{k} in the {', '.join(sorted(set(cats[cat])))} processing queue")
+        elif cat == "other":
+            parts.append(f"{k}: {'; '.join(sorted(set(cats[cat])))}")
+        else:
+            parts.append(f"{k} {_WAMO_LABEL[cat]}")
+    if n == 0:
+        parts = ["not found at the MPC yet (new submissions can take a while to appear; check the lines match what was sent)"]
+    elif n < n_lines:
+        parts.append(f"{n_lines - n} not found")
+    return dict(state=state, summary="; ".join(parts), n_found=n, desig=D, ref=", ".join(sorted(refs)))
+
+
+def wamo_check(db, cand_ids=None, include_published=False, fetch=None, chunk=400):
+    """Query WAMO for the tracklets in the log, store the results per log entry, return messages."""
+    fetch = fetch or wamo_http
+    done = {r[0] for r in db.q("SELECT log_uuid FROM wamo_checks WHERE state='published'")}
+    entries = [L for L in db.log_entries() if (L.get("tracklet") or "").strip()
+               and (not cand_ids or L["cand_id"] in cand_ids) and (include_published or L["uuid"] not in done)]
+    if not entries:
+        return dict(checked=0, messages=["Nothing to check: no logged tracklets" + ("" if include_published else
+                                         " that are not already published (use 'include published' to recheck them)")])
+    idmap, nlines = {}, {}
+    for L in entries:
+        ids, nlines[L["uuid"]] = wamo_identifiers(L)
+        for i in ids:
+            idmap.setdefault(_wkey(i), (i, []))[1].append(L["uuid"])
+    keys = list(idmap)
+    found, malformed, errors = {}, [], []
+    for k in range(0, len(keys), chunk):
+        part = [idmap[x][0] for x in keys[k:k + chunk]]
+        try:
+            resp = fetch(part)
+        except Exception as ex:
+            errors.append(f"{type(ex).__name__}: {ex}")
+            break
+        for item in (resp or {}).get("found") or []:
+            if isinstance(item, dict):
+                for inp, recs in item.items():
+                    found.setdefault(_wkey(inp), []).extend(recs or [])
+        malformed += (resp or {}).get("malformed") or []
+        if k + chunk < len(keys):
+            time.sleep(0.3)                     # MPC asks for at most 5 requests per second
+    if errors:
+        return dict(checked=0, error=errors[0], messages=[f"WAMO query failed ({errors[0]}). Nothing was changed; "
+                                                         f"you can also paste the lines at {WAMO_WEB}"])
+    now = utc_iso_now()
+    per = {L["uuid"]: {} for L in entries}
+    for key, recs in found.items():
+        for uid in (idmap.get(key) or (None, []))[1]:
+            for rec in recs:
+                per[uid][rec.get("obsid") or _wkey(rec.get("obs80")) or json.dumps(rec, sort_keys=True)] = (key, rec)
+    msgs, counts = [], {}
+    for L in entries:
+        uid = L["uuid"]
+        db.x("DELETE FROM wamo_results WHERE log_uuid=?", (uid,))
+        for key, rec in per[uid].values():
+            db.x("""INSERT INTO wamo_results(log_uuid,cand_id,input,obsid,obs80,status,status_decoded,iau_desig,ref,
+                    submission_id,submission_block_id,queried_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 (uid, L["cand_id"], idmap[key][0], rec.get("obsid"), rec.get("obs80"), rec.get("status"),
+                  rec.get("status_decoded"), rec.get("iau_desig"), str(rec.get("ref") or "") or None,
+                  rec.get("submission_id"), rec.get("submission_block_id"), now))
+        sm = wamo_summarize([r for _, r in per[uid].values()], nlines[uid])
+        db.x("INSERT OR REPLACE INTO wamo_checks(log_uuid,cand_id,queried_at,state,summary,n_found,n_lines,desig,ref) "
+             "VALUES (?,?,?,?,?,?,?,?,?)", (uid, L["cand_id"], now, sm["state"], sm["summary"], sm["n_found"],
+                                           nlines[uid], sm["desig"], sm["ref"]))
+        counts[sm["state"]] = counts.get(sm["state"], 0) + 1
+        msgs.append(f"{L['cand_id']} {L['night']} {L['station']}: {sm['summary']}")
+    db.commit()
+    head = f"Checked {len(entries)} tracklet{'s' if len(entries) != 1 else ''}: " + \
+        ", ".join(f"{v} {k.replace('_', ' ')}" for k, v in sorted(counts.items()))
+    if malformed:
+        msgs.append(f"{len(malformed)} identifier(s) not understood by WAMO, e.g. {malformed[0]}")
+    return dict(checked=len(entries), counts=counts, messages=[head] + msgs)
+
+
+def wamo_designations(db):
+    """{cand_id: designation} where every WAMO record naming a designation agrees on a single one."""
+    out = {}
+    for cid, d in db.q("SELECT cand_id, group_concat(DISTINCT trim(iau_desig)) FROM wamo_results "
+                       "WHERE iau_desig IS NOT NULL AND trim(iau_desig)!='' GROUP BY cand_id"):
+        ds = [x for x in (d or "").split(",") if x]
+        if len(ds) == 1 and ds[0].upper() != cid.upper():
+            out[cid] = ds[0]
+    return out
+
+
+def wamo_payload(db):
+    """WAMO status grouped by candidate (for the interface and the static report)."""
+    st = candidate_status(db)
+    checks = {r["log_uuid"]: dict(r) for r in db.q("SELECT * FROM wamo_checks")}
+    obs = {}
+    for r in db.q("SELECT log_uuid, obs80, status, status_decoded, iau_desig, ref FROM wamo_results ORDER BY obs80"):
+        obs.setdefault(r["log_uuid"], []).append(dict(obs80=(r["obs80"] or "").rstrip(), status=r["status"],
+                                                      text=r["status_decoded"], desig=r["iau_desig"], ref=r["ref"]))
+    sugg = wamo_designations(db)
+    by = {}
+    for L in db.log_entries():
+        if not (L.get("tracklet") or "").strip():
+            continue
+        c = db.candidate(L["cand_id"]) or {}
+        g = by.setdefault(L["cand_id"], dict(cid=L["cand_id"], status=st.get(L["cand_id"], {}).get("status", "open"),
+                                             priority=bool(st.get(L["cand_id"], {}).get("priority")),
+                                             designation=c.get("designation"), suggested=sugg.get(L["cand_id"]), entries=[]))
+        g["entries"].append(dict(uuid=L["uuid"], night=L["night"], station=L["station"], observer=L["observer"],
+                                 n_lines=len([l for l in L["tracklet"].splitlines() if l.strip()]), tracklet=L["tracklet"],
+                                 check=checks.get(L["uuid"]), obs=obs.get(L["uuid"], [])))
+    rows = sorted(by.values(), key=lambda g: g["cid"])
+    for g in rows:
+        g["entries"].sort(key=lambda e: e["night"] or "")
+    last = db.q("SELECT max(queried_at) FROM wamo_checks")[0][0]
+    return dict(candidates=rows, web=WAMO_WEB, last=last, colors=WAMO_STATES)
+
+
+# ----------------------------------------------------------------------------
 # Downloads
 # ----------------------------------------------------------------------------
 def http_get(url, timeout=90, retries=3):
@@ -1842,6 +2057,22 @@ def sun_moon(site, mjd_utc, ra_deg, dec_deg):
     else:
         out.update(sun_alt=alt_series(site, sun, t), moon_alt=alt_series(site, moon, t))
     return out
+
+
+def moon_sky_brightening(moon_alt, obj_alt, sep_deg, illum, k_ext=0.20):
+    """Sky brightening by the Moon at the target, V mag/arcsec^2 (>= 0), from Krisciunas & Schaefer (1991, PASP 103, 1033).
+    moon_alt, obj_alt, sep_deg in degrees; illum = Moon illuminated fraction; k_ext = V extinction (mag/airmass)."""
+    moon_alt, obj_alt = np.asarray(moon_alt, float), np.asarray(obj_alt, float)
+    sep, illum = np.asarray(sep_deg, float), np.asarray(illum, float)
+    alpha = np.degrees(np.arccos(np.clip(2 * illum - 1, -1, 1)))            # lunar phase angle, 0 = full
+    istar = 10 ** (-0.4 * (3.84 + 0.026 * alpha + 4e-9 * alpha ** 4))
+    f = 10 ** 5.36 * (1.06 + np.cos(np.radians(sep)) ** 2) + 10 ** (6.15 - sep / 40)
+    X = lambda z: (1 - 0.96 * np.sin(np.radians(z)) ** 2) ** -0.5
+    zm = 90 - np.clip(moon_alt, 0, 90)
+    z = 90 - np.clip(obj_alt, 5, 90)                                       # target near the horizon: cap at 85 deg
+    bm = np.where(moon_alt > 0, f * istar * 10 ** (-0.4 * k_ext * X(zm)) * (1 - 10 ** (-0.4 * k_ext * X(z))), 0.0)
+    b0 = 79.0 * 10 ** (-0.4 * k_ext * (X(z) - 1)) * X(z)                   # dark sky, 21.6 mag/arcsec^2 at zenith (nL)
+    return 2.5 * np.log10((bm + b0) / b0)
 
 
 def resolve_night(site, date_arg):
@@ -2539,8 +2770,10 @@ def _log_with_counts(db, cid):
     counts = {r[0]: r[1] for r in db.q("SELECT log_uuid, count(*) FROM observations WHERE cand_id=? AND log_uuid IS NOT NULL "
                                         "GROUP BY log_uuid", (cid,))}
     out = db.log_entries(cid)
+    checks = {r["log_uuid"]: dict(r) for r in db.q("SELECT * FROM wamo_checks WHERE cand_id=?", (cid,))}
     for L in out:
         L["n_obs"] = counts.get(L["uuid"], 0)
+        L["wamo"] = checks.get(L["uuid"])
     return out
 
 
@@ -2575,13 +2808,18 @@ def cand_night(db, orb, site, date, ni=None):
     ni = ni or night_info(site, date)
     tz = site.tz_hours
     cfg = db.station_cfg(site.code)
-    idx = np.where(ni["sun_alt"] < 0)[0]
+    idx = np.where(ni["sun_alt"] < 6)[0]                 # from a little before sunset to a little after sunrise
     if len(idx) == 0:
         idx = np.arange(len(ni["grid"]))
     e_mid = ephemeris(orb, site, [ni["tmid"]])
     alt = site.altitude(e_mid["ra"], e_mid["dec"], ni["grid"][idx])[0]
+    ov = radec_to_vec(math.radians(e_mid["ra"][0]), math.radians(e_mid["dec"][0]))
+    mv = ni["moon_vec"][idx]
+    sep = np.degrees(np.arccos(np.clip(mv @ ov / np.linalg.norm(mv, axis=1), -1, 1)))
+    dm = moon_sky_brightening(ni["moon_alt"][idx], alt, sep, ni["illum"][idx])
     out = dict(chart=dict(t=[hm(t) for t in ni["grid"][idx]], alt=np.round(alt, 1), sun=np.round(ni["sun_alt"][idx], 1),
-                          moon=np.round(ni["moon_alt"][idx], 1), min_alt=cfg.get("min_alt") or 25.0))
+                          moon=np.round(ni["moon_alt"][idx], 1), min_alt=cfg.get("min_alt") or 25.0,
+                          dm=np.round(dm, 2), illum=round(float(np.mean(ni["illum"][idx])), 3)))
     out["night"] = dict(date=date.isoformat(), site=site.code, tz=tz, summary=night_summary(
         dict(site=site, date=date.isoformat(), lim=cfg.get("lim_mag") or 22.0, min_alt=cfg.get("min_alt") or 25.0,
              fov=cfg.get("fov_arcmin") or 20.0, night=ni)))
@@ -2704,10 +2942,11 @@ def build_static_app(db, codes, date_arg=None, nights=1, window=30, plan_fn=None
             for cid, orb in orbits.items():
                 x = cand_night(db, orb, site, d, meta["night"])
                 if "_base" not in nd:
-                    nd["_base"] = dict(chart={k: v for k, v in x["chart"].items() if k != "alt"}, night=x["night"])
-                nd[cid] = dict(alt=x["chart"]["alt"], eph=x.get("eph"))
+                    nd["_base"] = dict(chart={k: v for k, v in x["chart"].items() if k not in ("alt", "dm")}, night=x["night"])
+                nd[cid] = dict(alt=x["chart"]["alt"], dm=x["chart"]["dm"], eph=x.get("eph"))
             data["nightdata"].setdefault(code, {})[D] = nd
         data["promising"][D] = promising_payload(promising_list(plans, seasons), status, D, window)
+    data["wamo"] = wamo_payload(db)
     for cid in db.candidate_ids():
         data["cands"][cid] = cand_static(db, cid, status.get(cid))
         data["psv"][cid] = export_psv(db.observations(cid), cid)
@@ -2829,7 +3068,7 @@ table.trk td{white-space:normal}
 <div id="robanner"></div>
 <main>
   <section>
-    <div class="tabs"><button class="tab" data-v="station">Station plan</button><button class="tab" data-v="promising">Most promising · all stations</button><button class="tab" data-v="sky">Sky map</button></div>
+    <div class="tabs"><button class="tab" data-v="station">Station plan</button><button class="tab" data-v="promising">Most promising · all stations</button><button class="tab" data-v="sky">Sky map</button><button class="tab" data-v="mpc">MPC status</button></div>
     <div id="summary" class="mut"></div>
     <div class="fbar" id="fbar">
       <label class="sl" title="Show only candidates at least this bright">V ≤ <b id="vval">any</b><input type="range" id="vmax" step="0.1" min="18" max="26" value="26"></label>
@@ -2850,6 +3089,10 @@ table.trk td{white-space:normal}
     <div id="v-promising" hidden><div id="pnote" class="mut small" style="margin-bottom:8px"></div>
       <div class="tablewrap"><table id="ptbl"><thead></thead><tbody></tbody></table></div></div>
     <div id="v-sky" hidden><div id="sky"></div></div>
+    <div id="v-mpc" hidden><div class="toolbar"><button class="pri rw" id="wamobtn" title="Ask the MPC (WAMO API) about every logged tracklet">Check with WAMO</button>
+      <label class="chk rw"><input type="checkbox" id="wamoall"> include published</label>
+      <a class="ghost" href="https://minorplanetcenter.net/wamo/" target="_blank" rel="noopener">WAMO web page ↗</a><span id="wamonote" class="small mut"></span></div>
+      <div class="tablewrap"><table id="mtbl"><thead></thead><tbody></tbody></table></div></div>
   </section>
   <aside>
     <div class="panel"><h3>Progress</h3><div id="bar" class="bar"></div><div id="legend" class="legend"></div>
@@ -2875,11 +3118,12 @@ function staticApi(p,body){
  switch(u.pathname){
   case '/api/init':return S.init;
   case '/api/progress':return S.progress;
+  case '/api/wamo':return S.wamo||{candidates:[],colors:{},last:null};
   case '/api/plan':return need((S.plans[site]||{})[date],`The night of ${date} at ${site}`);
   case '/api/promising':return need(S.promising[date],`The night of ${date}`);
   case '/api/skymap':return {svg:need((S.sky[site]||{})[date],`The sky map for ${date}`)};
   case '/api/cand':{const c=need(S.cands[q.id],'Candidate '+q.id);const nd=((S.nightdata[site]||{})[date])||{};const x=nd[q.id],b=nd._base;
-   const out=Object.assign({},c);if(x&&b){out.chart=Object.assign({},b.chart,{alt:x.alt});out.night=b.night;out.eph=x.eph}return out}}
+   const out=Object.assign({},c);if(x&&b){out.chart=Object.assign({},b.chart,{alt:x.alt,dm:x.dm});out.night=b.night;out.eph=x.eph}return out}}
  throw new Error('not available in a static report')}
 function dlPSV(cid){const b=new Blob([S.psv[cid]||''],{type:'text/plain'});const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=cid+'.psv';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}
 async function api(p,body){if(S)return staticApi(p,body);const r=await fetch(p,body!==undefined?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{});
@@ -2915,11 +3159,11 @@ async function init(){
   $('#date').min=S.dates[0];$('#date').max=S.dates[S.dates.length-1];$('#date').value=S.default_date;
   $('#lim').disabled=true;$('#minalt').disabled=true;$('#lim').title=$('#minalt').title='fixed in a snapshot';$('#ver').textContent='v'+INIT.version+' · report'}
  VIEW=LS.get(RO?'tt_view_ro':'tt_view')||(RO?'promising':'station');document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.dataset.v==VIEW));
- ['station','promising','sky'].forEach(k=>$('#v-'+k).hidden=k!=VIEW);
+ ['station','promising','sky','mpc'].forEach(k=>$('#v-'+k).hidden=k!=VIEW);
  $('#tonight').onclick=()=>{$('#date').value='';refresh()};
  $('#rank').onchange=()=>{LS.set('tt_rank',$('#rank').value);sortKey=null;renderTable()};
  $('#showall').onchange=renderTable;$('#filter').oninput=renderTable;$('#onlypri').onchange=renderTable;$('#onlymine').onchange=renderTable;
- $('#stbtn').onclick=openStations;$('#impbtn').onclick=openImport;$('#trkbtn').onclick=openTracklet;
+ $('#wamobtn').onclick=wamoCheck;$('#stbtn').onclick=openStations;$('#impbtn').onclick=openImport;$('#trkbtn').onclick=openTracklet;
  $('#modalbg').onclick=e=>{if(e.target.id=='modalbg')closeModal()};
  document.addEventListener('keydown',e=>{if(e.key=='Escape'){closeModal();closeDrawer()}});
  if(!INIT.stations.length){$('#summary').innerHTML='No station configured yet — add one with <b>Stations…</b>.';openStations();loadProgress();return}
@@ -2932,9 +3176,34 @@ function fillStations(){const sel=$('#station');const cur=sel.value||LS.get('tt_
  const r=$('#replink');r.href='/report.html?site='+encodeURIComponent(INIT.stations.map(s=>s.code).join(','))}
 async function refresh(){await Promise.all([loadPlan(),loadProgress()]);await loadView();if(SEL&&$('#drawer').classList.contains('open'))openCand(SEL);
  if(!RO)$('#replink').href='/report.html?'+new URLSearchParams({site:INIT.stations.map(s=>s.code).join(','),date:$('#date').value})}
+function fbarVis(){const m=VIEW==='mpc';$('#fbar').style.display=m?'none':'';$('#summary').style.display=m?'none':''}
 function setView(v){VIEW=v;LS.set(RO?'tt_view_ro':'tt_view',v);document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.dataset.v==v));
- ['station','promising','sky'].forEach(k=>$('#v-'+k).hidden=k!=v);loadView()}
-async function loadView(){if(VIEW=='promising')await loadPromising();else if(VIEW=='sky')await loadSky()}
+ ['station','promising','sky','mpc'].forEach(k=>$('#v-'+k).hidden=k!=v);loadView()}
+async function loadView(){fbarVis();if(VIEW=='promising')await loadPromising();else if(VIEW=='sky')await loadSky();else if(VIEW=='mpc')await loadMPC()}
+let WAMO=null;const WOPEN=new Set();
+async function loadMPC(){try{WAMO=await api('/api/wamo')}catch(e){$('#wamonote').textContent='Error: '+e.message;return}renderMPC()}
+function wbadge(ch){const st=ch?ch.state:'unchecked',c=(WAMO&&WAMO.colors[st])||'#9aa0a6';return `<span class="pill" style="background:${c}">${esc(st.replace('_',' '))}</span>`}
+function renderMPC(){const W=WAMO;if(!W)return;const n=W.candidates.reduce((a,g)=>a+g.entries.length,0);
+ $('#wamonote').innerHTML=n?`${n} logged tracklet${n==1?'':'s'} for ${W.candidates.length} candidate${W.candidates.length==1?'':'s'} · last WAMO check: ${W.last?esc(W.last.replace('T',' ').slice(0,16))+' UTC':'never'}`:'No tracklets logged yet: use “Log tracklet…” with the lines you sent to the MPC.';
+ $('#mtbl thead').innerHTML='<tr>'+['Candidate','Night','Stn','Obs','MPC state','Summary','MPC designation','Reference','Checked (UTC)',''].map(h=>`<th>${h}</th>`).join('')+'</tr>';
+ let h='';for(const g of W.candidates){const c=COLORS[g.status]||'#888';g.entries.forEach((e,i)=>{const ch=e.check||{};
+  const des=i==0?`${g.designation?esc(g.designation):''}${g.suggested&&g.suggested!==g.designation?`<div class="small">MPC: <b>${esc(g.suggested)}</b> <button class="ghost rw" style="padding:0 6px" onclick="setDesig('${esc(g.cid)}','${esc(g.suggested)}')">record</button></div>`:''}`:'';
+  h+=`<tr style="background:${tint(c,.10)};box-shadow:inset 4px 0 0 ${c}"><td>${i==0?`<a style="cursor:pointer" onclick="openCand('${esc(g.cid)}')"><b>${esc(g.cid)}</b></a>${g.priority?' ★':''} ${pill(g.status)}`:''}</td>
+  <td>${esc(e.night)}</td><td>${esc(e.station)}</td><td class="num">${e.n_lines}</td><td>${wbadge(e.check)}</td><td style="white-space:normal;min-width:180px">${esc(ch.summary||'not checked yet')}</td>
+  <td>${des}</td><td>${esc(ch.ref||'')}</td><td class="small">${esc((ch.queried_at||'').replace('T',' ').slice(0,16))}</td>
+  <td style="white-space:nowrap"><button class="ghost small" style="padding:0 5px" onclick="toggleW('${e.uuid}')" title="per-observation WAMO messages">${WOPEN.has(e.uuid)?'▾':'▸'}</button><button class="ghost small" style="padding:0 5px;margin-left:3px" title="copy the tracklet lines (to paste in the WAMO web form)" onclick="copyLines('${e.uuid}')">⧉</button></td></tr>`;
+  if(WOPEN.has(e.uuid))h+=`<tr><td></td><td colspan="9"><div style="overflow-x:auto;max-width:860px"><pre class="small" style="margin:4px 0">${e.obs.length?e.obs.map(o=>esc(o.obs80)+'\n    → '+esc(o.text||o.status||'')).join('\n'):esc(e.tracklet)+'\n    → no WAMO result stored'}</pre></div></td></tr>`})}
+ $('#mtbl tbody').innerHTML=h||`<tr><td colspan="10" class="empty">No tracklets logged yet.</td></tr>`}
+const WCOL={published:'#10b981',identified:'#14b8a6',processing:'#3b82f6',itf:'#f59e0b',problem:'#dc2626',not_found:'#8a8f98',other:'#6b7280'};
+function wbadge2(ch){return `<span class="pill" style="background:${WCOL[ch.state]||'#888'}">${esc((ch.state||'').replace('_',' '))}</span>`}
+function toggleW(u){WOPEN.has(u)?WOPEN.delete(u):WOPEN.add(u);renderMPC()}
+function copyLines(u){let t='';for(const g of WAMO.candidates)for(const e of g.entries)if(e.uuid==u)t=e.tracklet;
+ const ok=()=>toast('Tracklet lines copied: paste them in the WAMO web form'),fb=()=>{const a=document.createElement('textarea');a.value=t;document.body.appendChild(a);a.select();try{document.execCommand('copy');ok()}catch(e){toast('Copy failed',true)}a.remove()};
+ if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(t).then(ok,fb);else fb()}
+async function wamoCheck(){const b=$('#wamobtn');b.disabled=true;$('#wamonote').innerHTML='<span class="spin"></span>Asking the MPC…';
+ try{const r=await api('/api/wamo/check',{all:$('#wamoall').checked});toast(r.messages[0]||'Done')}catch(e){toast(e.message,true);$('#wamonote').textContent='WAMO: '+e.message}
+ b.disabled=false;await loadMPC();loadProgress()}
+async function setDesig(cid,d){try{await api('/api/setdesig',{cand:cid,designation:d});toast(cid+': designation '+d+' recorded');await loadMPC()}catch(e){toast(e.message,true)}}
 async function loadPromising(){$('#pnote').innerHTML='<span class="spin"></span>Ranking candidates for all stations…';
  const my=++SEQ.prom;let res;try{res=await api('/api/promising?'+new URLSearchParams({date:$('#date').value}))}catch(e){if(my===SEQ.prom){$('#pnote').textContent='Error: '+e.message;$('#ptbl tbody').innerHTML=''}return}
  if(my!==SEQ.prom)return;PROM=res;
@@ -3116,15 +3385,39 @@ function drawOrbit(){const box=$('#orbbox');if(!box||!ORB)return;O3=orbSetup();
  Two-body drawing from the fitted osculating elements, planets from JPL mean elements: positions decades away from now are indicative only.</div>`;
  orbBind();$('#orbsl').oninput=e=>orbSetT(+e.target.value);$('#orbdate').onchange=e=>{if(e.target.value)orbSetT(isoMJD(e.target.value)-ORB.mjd+0.25)};
  if(OPLAY){cancelAnimationFrame(OPLAY);OPLAY=null}if(OCID!==ORB.cid){OT=0;OCID=ORB.cid}OT=Math.max(-O3.P*365.25/2,Math.min(O3.P*365.25/2,OT));requestAnimationFrame(orbRender)}
-function chartSVG(c){if(!c)return'';const W=560,H=150,L=28,B=18,n=c.t.length,X=i=>L+(W-L-6)*i/(n-1),Y=a=>6+(H-B-6)*(1-Math.max(0,a)/90);
+// background lightness 0 (black) .. 1 (white): twilight from the Sun, moonlight from the K&S sky brightening
+function sunL(h){const P=[[-18,0],[-12,.16],[-6,.38],[0,.66],[0.01,.9],[6,1]];if(h<=-18)return 0;if(h>=6)return 1;
+ for(let i=1;i<P.length;i++)if(h<=P[i][0]){const [a,la]=P[i-1],[b,lb]=P[i];return la+(lb-la)*(h-a)/(b-a)}return 1}
+const moonL=dm=>dm>0?0.62*Math.sqrt(Math.min(dm,3.5)/3.5):0;
+const grey=L=>{const v=Math.round(255*Math.min(1,Math.max(0,L)));return `rgb(${v},${v},${v})`};
+function chartSVG(c){if(!c)return'';const W=620,H=190,L=30,T=16,B=18,R=6,n=c.t.length,pw=W-L-R,ph=H-T-B,X=i=>L+pw*i/(n-1),Y=a=>T+ph*(1-Math.max(0,a)/90);
+ const dm=c.dm||c.t.map(()=>0);
  let s=`<svg viewBox="0 0 ${W} ${H}" style="width:100%">`;
- let i0=-1;for(let i=0;i<=n;i++){const d=i<n&&c.sun[i]<-18;if(d&&i0<0)i0=i;if(!d&&i0>=0){s+=`<rect x="${X(i0)}" y="6" width="${X(i-1)-X(i0)}" height="${H-B-6}" fill="currentColor" opacity=".08"/>`;i0=-1}}
- [0,30,60,90].forEach(a=>s+=`<line x1="${L}" x2="${W-6}" y1="${Y(a)}" y2="${Y(a)}" stroke="currentColor" stroke-opacity=".12"/><text x="${L-4}" y="${Y(a)+3}" text-anchor="end">${a}°</text>`);
- s+=`<line x1="${L}" x2="${W-6}" y1="${Y(c.min_alt)}" y2="${Y(c.min_alt)}" stroke="#e11d48" stroke-dasharray="4 3" stroke-opacity=".7"/>`;
+ // background: one slice per time step
+ for(let i=0;i<n;i++){const x0=i?(X(i-1)+X(i))/2:L,x1=i<n-1?(X(i)+X(i+1))/2:W-R;
+  s+=`<rect x="${x0.toFixed(2)}" y="${T}" width="${(x1-x0+1.2).toFixed(2)}" height="${ph}" fill="${grey(Math.max(sunL(c.sun[i]),moonL(dm[i])))}" shape-rendering="crispEdges"/>`}
+ // twilight boundaries (Sun at 0, -6, -12, -18 deg) and band labels
+ const cross=[];for(const lev of [0,-6,-12,-18])for(let i=1;i<n;i++){const a=c.sun[i-1]-lev,b=c.sun[i]-lev;if(a*b<0||(b===0&&a!==0)){const fr=a/(a-b);cross.push([lev,X(i-1)+(X(i)-X(i-1))*fr])}}
+ for(const [lev,x] of cross)s+=`<line x1="${x}" x2="${x}" y1="${T}" y2="${T+ph}" stroke="#f59e0b" stroke-opacity="${lev===0?.9:.55}" stroke-width="1" ${lev===0?'':'stroke-dasharray="3 2"'}/>`;
+ const band=(hi,lo,lab)=>{for(const side of [0,1]){const xs=cross.filter(([l])=>l===hi||l===lo).map(([,x])=>x).sort((a,b)=>a-b);if(xs.length<2)continue;
+   const pair=side===0?xs.slice(0,2):xs.slice(-2);if(side===1&&xs.length<4)continue;const w=pair[1]-pair[0],t=w>40?lab:(w>6?lab[0].toUpperCase():'');if(t)s+=`<text x="${(pair[0]+pair[1])/2}" y="${T-4}" text-anchor="middle" style="font-size:9px"><title>${lab} twilight</title>${t}</text>`}};
+ band(0,-6,'civil');band(-6,-12,'nautical');band(-12,-18,'astronomical');
+ // grid, minimum altitude
+ [0,30,60,90].forEach(a=>s+=`<line x1="${L}" x2="${W-R}" y1="${Y(a)}" y2="${Y(a)}" stroke="#808080" stroke-opacity=".35"/><text x="${L-4}" y="${Y(a)+3}" text-anchor="end">${a}°</text>`);
+ s+=`<line x1="${L}" x2="${W-R}" y1="${Y(c.min_alt)}" y2="${Y(c.min_alt)}" stroke="#e11d48" stroke-dasharray="5 3" stroke-width="1.2" stroke-opacity=".85"/>`;
+ // curves with a halo so they read on both black and white
  const path=arr=>arr.map((a,i)=>`${i?'L':'M'}${X(i).toFixed(1)},${Y(a).toFixed(1)}`).join('');
- s+=`<path d="${path(c.moon)}" fill="none" stroke="#94a3b8" stroke-dasharray="3 3"/><path d="${path(c.alt)}" fill="none" stroke="var(--acc)" stroke-width="2"/>`;
- for(let i=0;i<n;i+=Math.max(1,Math.round(n/8)))s+=`<text x="${X(i)}" y="${H-4}" text-anchor="middle">${c.t[i]}</text>`;
- return s+`</svg><div class="small mut">Altitude tonight (UT). Shaded: astronomical darkness · red dashed: station minimum altitude · grey dashed: Moon.</div>`}
+ s+=`<path d="${path(c.moon)}" fill="none" stroke="#000" stroke-opacity=".35" stroke-width="3"/><path d="${path(c.moon)}" fill="none" stroke="#c4b5fd" stroke-width="1.4" stroke-dasharray="4 3"/>`;
+ s+=`<path d="${path(c.alt)}" fill="none" stroke="#fff" stroke-opacity=".85" stroke-width="4.5"/><path d="${path(c.alt)}" fill="none" stroke="#2563eb" stroke-width="2.2"/>`;
+ s+=`<rect x="${L}" y="${T}" width="${pw}" height="${ph}" fill="none" stroke="#808080" stroke-opacity=".5"/>`;
+ for(let i=0;i<n;i+=Math.max(1,Math.round(n/9)))s+=`<text x="${X(i)}" y="${H-4}" text-anchor="middle">${c.t[i]}</text>`;
+ s+='</svg>';
+ // moonlight summary while the target is usable in darkness
+ let mx=0;for(let i=0;i<n;i++)if(c.sun[i]<-18&&c.alt[i]>=c.min_alt)mx=Math.max(mx,dm[i]);
+ const sw=(L,t)=>`<span style="display:inline-block;width:14px;height:10px;background:${grey(L)};border:1px solid #8888;vertical-align:-1px;margin:0 3px 0 8px"></span>${t}`;
+ const ill=c.illum!=null?Math.round(100*c.illum)+'% lit':'';
+ return s+`<div class="small mut">Altitude (UT): <b style="color:#2563eb">target</b>, <span style="color:#8b5cf6">Moon</span> (dashed), <span style="color:#e11d48">station minimum</span>. Background:${sw(1,'day')}${sw(.55,'civil (C)')}${sw(.3,'nautical (N)')}${sw(.1,'astronomical twilight (A)')}${sw(0,'dark')}${sw(moonL(1),'moonlit')}<br>
+ Lighter grey at night = sky brightened by the Moon at the target (Krisciunas &amp; Schaefer 1991)${ill?'; Moon '+ill:''}${mx>0.05?`; worst while observable: +${mx.toFixed(1)} mag/arcsec²`:'; no significant moonlight while observable'}.</div>`}
 async function openCand(cid){
  SEL=cid;document.querySelectorAll('#tbl tbody tr').forEach(t=>t.classList.toggle('sel',t.dataset.c==cid));
  $('#drawer').classList.add('open');$('#dcontent').innerHTML='<span class="spin"></span>Loading '+esc(cid)+'…';
@@ -3149,7 +3442,7 @@ async function openCand(cid){
  <label>Observer<input name="observer" value="${esc(LS.get('tt_observer')||'')}"></label>
  <label>Status<select name="status">${INIT.log_statuses.map(s=>`<option${s=='detected'?' selected':''}>${s}</option>`).join('')}</select></label>
  <label>Mag<input name="mag"></label><label>Limiting mag<input name="lim"></label><label class="wide">Notes<input name="notes"></label><button class="pri">Add log entry</button></form></div>`;
- h+=`<h4>Recovery log</h4>`+(d.log.length?`<table class="small"><tr><th>Night</th><th>Stn</th><th>Observer</th><th>Status</th><th>Mag</th><th>Notes</th><th></th></tr>`+d.log.map(L=>`<tr><td>${esc(L.night)}</td><td>${esc(L.station)}</td><td>${esc(L.observer||'')}</td><td>${esc(L.status)}</td><td>${f(L.mag,2)}</td><td style="white-space:normal">${esc(L.notes||'')}${L.tracklet?`<details><summary class="small">MPC tracklet · ${L.n_obs||0} position${L.n_obs==1?'':'s'}</summary><pre>${esc(L.tracklet)}</pre></details>`:''}</td><td style="white-space:nowrap"><button class="ghost rw" style="padding:1px 6px" title="edit this entry or its tracklet" onclick="openLogEdit('${esc(L.uuid)}')">edit</button> <button class="ghost rw" style="padding:1px 6px" title="delete" onclick="delLog('${esc(L.uuid)}')">✕</button></td></tr>`).join('')+'</table>':'<div class="mut small">No entries yet.</div>');
+ h+=`<h4>Recovery log</h4>`+(d.log.length?`<table class="small"><tr><th>Night</th><th>Stn</th><th>Observer</th><th>Status</th><th>Mag</th><th>Notes</th><th></th></tr>`+d.log.map(L=>`<tr><td>${esc(L.night)}</td><td>${esc(L.station)}</td><td>${esc(L.observer||'')}</td><td>${esc(L.status)}</td><td>${f(L.mag,2)}</td><td style="white-space:normal">${esc(L.notes||'')}${L.wamo?`<div class="small" style="margin-top:2px">MPC: ${wbadge2(L.wamo)} ${esc(L.wamo.summary)} <span class="mut">(${esc((L.wamo.queried_at||'').slice(0,10))})</span></div>`:''}${L.tracklet?`<details><summary class="small">MPC tracklet · ${L.n_obs||0} position${L.n_obs==1?'':'s'}</summary><pre>${esc(L.tracklet)}</pre></details>`:''}</td><td style="white-space:nowrap"><button class="ghost rw" style="padding:1px 6px" title="edit this entry or its tracklet" onclick="openLogEdit('${esc(L.uuid)}')">edit</button> <button class="ghost rw" style="padding:1px 6px" title="delete" onclick="delLog('${esc(L.uuid)}')">✕</button></td></tr>`).join('')+'</table>':'<div class="mut small">No entries yet.</div>');
  if(d.eph)h+=`<h4>Ephemeris tonight from ${esc(st)} (J2000)</h4><div style="overflow-x:auto"><table class="small"><tr><th>UT</th><th>RA</th><th>Dec</th><th class="num">Alt</th><th class="num">V</th><th class="num">″/h</th><th class="num">PA</th><th class="num">1σ″</th>
   <th class="num" title="Sun altitude">☉ alt</th><th class="num" title="Solar elongation of the candidate">☉ elong</th><th class="num" title="Moon altitude (topocentric)">☾ alt</th><th class="num" title="Angular distance Moon–candidate">☾ dist</th><th class="num" title="Moon illuminated fraction">☾ lit</th></tr>`+
   d.eph.map(e=>`<tr style="${e.alt<(d.chart?d.chart.min_alt:0)?'opacity:.5':''}"><td>${e.ut}</td><td>${e.ra}</td><td>${e.dec}</td><td class="num">${f(e.alt,0)}°</td><td class="num">${f(e.V)}</td><td class="num">${f(e.rate,2)}</td><td class="num">${f(e.pa,0)}</td><td class="num">${sg(e.smaj)}</td>
@@ -3333,6 +3626,8 @@ def serve(db, host="127.0.0.1", port=8765, open_browser=False, window_days=30):
                 if u.path == "/api/skymap":
                     site, rows, meta = get_plan(p.get("site", ""), p.get("date"))
                     return self._json(dict(svg=sky_payload(site, rows, meta, candidate_status(db))))
+                if u.path == "/api/wamo":
+                    return self._json(wamo_payload(db))
                 if u.path == "/api/progress":
                     return self._json(progress_api(db))
                 if u.path == "/api/cand":
@@ -3424,6 +3719,17 @@ def serve(db, host="127.0.0.1", port=8765, open_browser=False, window_days=30):
                         r = log_tracklets(db, data.get("text", ""), data.get("observer"), cand, None,
                                           refit=bool(data.get("refit", True)), dry_run=bool(data.get("dry_run")))
                     return self._json(r)
+                if self.path == "/api/wamo/check":
+                    cids = [db.resolve_id(c) for c in (data.get("cands") or [])] or None
+                    r = wamo_check(db, [c for c in cids if c] if cids else None, include_published=bool(data.get("all")))
+                    return self._json(r, 502 if r.get("error") else 200)
+                if self.path == "/api/setdesig":
+                    cid = db.resolve_id(data.get("cand", ""))
+                    if not cid:
+                        raise ValueError("unknown candidate")
+                    db.x("UPDATE candidates SET designation=? WHERE id=?", ((data.get("designation") or "").strip() or None, cid))
+                    db.commit()
+                    return self._json(dict(ok=True))
                 if self.path == "/api/priority":
                     cid = db.resolve_id(data.get("cand", ""))
                     if not cid:
@@ -3897,6 +4203,50 @@ def cmd_tracklet(args):
             print("  (dry run: nothing written)")
 
 
+def cmd_wamo(args):
+    db = open_db(args)
+    cids = None
+    if args.ids:
+        cids = []
+        for i in args.ids:
+            c = db.resolve_id(i)
+            if not c:
+                raise SystemExit(f"unknown candidate {i}")
+            cids.append(c)
+    if not args.show:
+        r = wamo_check(db, cids, include_published=args.all)
+        print(r["messages"][0])
+        if r.get("error"):
+            raise SystemExit(1)
+    pay = wamo_payload(db)
+    rows = []
+    for g in pay["candidates"]:
+        if cids and g["cid"] not in cids:
+            continue
+        for e in g["entries"]:
+            ch = e["check"] or {}
+            rows.append([g["cid"], e["night"], e["station"], e["n_lines"], ch.get("state", "not checked"),
+                         ch.get("desig") or "", (ch.get("queried_at") or "")[:16].replace("T", " "), ch.get("summary") or ""])
+    if rows:
+        print_table(["Cand", "Night", "Stn", "Obs", "MPC state", "MPC desig", "Checked (UTC)", "Summary"], rows)
+    else:
+        print("No logged tracklets yet (use `tracklet` to log what you sent to the MPC).")
+    sugg = wamo_designations(db)
+    for cid, d in sorted(sugg.items()):
+        if cids and cid not in cids:
+            continue
+        cur = (db.candidate(cid) or {}).get("designation")
+        if (cur or "") == d:
+            continue
+        if args.set_designations:
+            db.x("UPDATE candidates SET designation=? WHERE id=?", (d, cid))
+            print(f"{cid}: designation set to {d}" + (f" (was {cur})" if cur else ""))
+        else:
+            print(f"{cid}: the MPC uses designation {d}" + (f" (recorded: {cur})" if cur else "") + " - add --set-designations to record it")
+    db.commit()
+    print(f"Web form for manual checks: {WAMO_WEB}")
+
+
 def cmd_priority(args):
     db = open_db(args)
     if args.action == "list":
@@ -4190,6 +4540,13 @@ def build_parser():
     s.add_argument("--no-fit", action="store_true")
     s.set_defaults(func=cmd_tracklet)
 
+    s = sub.add_parser("wamo", help="ask the MPC (WAMO) what happened to the tracklets you logged")
+    s.add_argument("ids", nargs="*", help="candidates to check (default: all with logged tracklets)")
+    s.add_argument("--all", action="store_true", help="also recheck tracklets already published")
+    s.add_argument("--show", action="store_true", help="show the stored results without querying")
+    s.add_argument("--set-designations", action="store_true", help="record the designation the MPC uses for each candidate")
+    s.set_defaults(func=cmd_wamo)
+
     s = sub.add_parser("priority", help="flag/unflag priority targets")
     s.add_argument("action", choices=["add", "rm", "list"])
     s.add_argument("ids", nargs="*")
@@ -4239,6 +4596,11 @@ def main(argv=None):
         r = args.func(args)
     except ValueError as e:          # user errors: print a clean message instead of a traceback
         raise SystemExit(f"error: {e}")
+    except BrokenPipeError:          # output piped into e.g. `head`
+        try:
+            sys.stdout.close()
+        except Exception:
+            pass
     return r or 0
 
 

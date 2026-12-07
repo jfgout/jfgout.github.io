@@ -76,6 +76,32 @@ For each tracklet (one object, one station, one night), the program does the fol
 
 In the interface: **Log tracklet…**, then paste, *Preview*, and *Log tracklet(s)*.
 
+### Checking what the MPC did with your tracklets (WAMO)
+
+The program asks the MPC's *Where Are My Observations?* service (its WAMO API) about every tracklet in your log. It sends the 80-column lines you logged, exactly as you submitted them, plus each tracklet's trkSub and station code. The answers are matched back to the candidate, so you don't need to recognise a tracklet ID.
+
+```
+python tnotrack.py wamo                       # check all logged tracklets not yet published
+python tnotrack.py wamo C504 --all            # one candidate, including published ones
+python tnotrack.py wamo --show                # show the stored results without asking the MPC
+python tnotrack.py wamo --set-designations    # record the designation the MPC uses for each candidate
+```
+
+Each tracklet gets a state and a summary:
+
+| State | Meaning |
+|---|---|
+| published | published, with the designation and the reference (MPEC/MPS) |
+| identified | identified, publication pending |
+| processing | in a processing queue (e.g. tno/new), or on the NEOCP |
+| itf | placed in the Isolated Tracklet File |
+| problem | rejected, deleted, near-duplicate, not a minor planet… |
+| not_found | not found at the MPC (yet) |
+
+In the interface, the **MPC status** tab lists the tracklets by candidate, with a **Check with WAMO** button. **▸** shows the MPC's message for every observation, **⧉** copies the lines for the [WAMO web page](https://minorplanetcenter.net/wamo/), and **record** stores the MPC designation. The candidate panel shows the WAMO state under each tracklet. The static report shows the results of the last check.
+
+A check takes one request per 400 identifiers, spaced to stay within the MPC's limit of 5 requests per second. Recently submitted tracklets can take a while to appear.
+
 ### Correcting a tracklet or a report
 
 Each log entry remembers the positions its tracklet added. In the candidate panel, click **edit** on an entry. You can change any field or the tracklet text, or choose another candidate if it was misidentified.
@@ -152,7 +178,7 @@ This opens the interface in your web browser; it runs locally, and nothing is se
   The sliders filter the station table, the most-promising table and the sky map, and *reset* clears them. They also work in the static report.
 - **Candidate table:** each row is tinted with the status colour (open, planned, attempted, recovered, reported). Use the status chips to filter, the checkbox to include objects that are too faint or not observable, and the column headers to sort.
 - **Progress panel:** status counts, log entries by station, and recent activity.
-- **Candidate panel** (click a row): altitude through the night, an **interactive 3D orbit view** (Sun, planets, Kuiper belt, the candidate's orbit and position). Drag to rotate or tilt, scroll or pinch to zoom, shift-drag to pan; there are Top, Edge-on and Oblique presets and a fullscreen button. Below the view, a date slider (one orbital period, centred on the selected night), a calendar and a ▶ play button move the candidate and the planets in time; *night* returns to the selected night. These are two-body positions, so far from the present they are indicative only. an hourly ephemeris with uncertainties, the recovery log, network astrometry and download links. It also has a form to log an observation; your observer name is remembered.
+- **Candidate panel** (click a row): altitude through the night, on a background that runs from white (day) through grey (civil, nautical and astronomical twilight, labelled C/N/A) to black (dark night). At night the background turns lighter grey where the Moon brightens the sky at the target, using the Krisciunas & Schaefer (1991) moonlit-sky model, and the legend gives the worst brightening, in mag/arcsec², while the target is observable. The panel also has an **interactive 3D orbit view** (Sun, planets, Kuiper belt, the candidate's orbit and position). Drag to rotate or tilt, scroll or pinch to zoom, shift-drag to pan; there are Top, Edge-on and Oblique presets and a fullscreen button. Below the view, a date slider (one orbital period, centred on the selected night), a calendar and a ▶ play button move the candidate and the planets in time; *night* returns to the selected night. These are two-body positions, so far from the present they are indicative only. an hourly ephemeris with uncertainties, the recovery log, network astrometry and download links. It also has a form to log an observation; your observer name is remembered.
 - **Stations…:** add or edit stations (limit V, field of view, minimum altitude, σ, time zone, and coordinates if needed). **Import astrometry…:** paste measurements; the affected orbits are refitted.
 
 `python tnotrack.py gui --host 0.0.0.0` makes it reachable by others on your local network, at `http://<your computer's address>:8765`. `serve` is the same thing without opening a browser.

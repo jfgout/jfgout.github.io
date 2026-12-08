@@ -53,10 +53,11 @@ python tnotrack.py obs C504 --format mpc               # all astrometry of a can
 | open | no activity yet |
 | planned | a station has logged a plan |
 | attempted | searched for but not seen (`attempted` / `not_found`) |
-| reported | observed on **one** night |
-| recovered | observed on **two or more** nights |
+| detected | seen (`detected` / `measured`), but nothing reported to the MPC yet |
+| reported | reported to the MPC on **one** night |
+| recovered | reported to the MPC on **two or more** nights |
 
-A night counts as observed if any station logged `detected`, `measured` or `reported` for it, or if network astrometry from that night is accepted by the orbit fit. Two stations on the same night count as one night. Positions that the fit rejects don't count.
+A night counts as reported if any station logged `reported` for it, or if network astrometry from that night is accepted by the orbit fit. That astrometry must either belong to a `reported` log entry or have no log entry at all, since imported astrometry is taken as submitted. A night that is only `detected` or `measured` doesn't count: an object reported on one night and only detected on another stays *reported*. Two stations on the same night count as one night. Positions that the fit rejects don't count.
 
 ## Logging MPC tracklets
 
@@ -233,7 +234,14 @@ python tnotrack.py gui
 
 This opens the interface in your web browser; it runs locally, and nothing is sent anywhere. It has:
 
-- **Five tabs:** *Station plan* (the ranked list for the chosen station and night), *Most promising · all stations*, *Sky map*, *MPC status* (what the MPC did with your tracklets, via WAMO) and *MPC search* (known objects and the Isolated Tracklet File).
+- **Six tabs:** *Station plan* (the ranked list for the chosen station and night), *Most promising · all stations*, *Sky map*, *Observations*, *MPC status* (what the MPC did with your tracklets, via WAMO) and *MPC search* (known objects and the Isolated Tracklet File).
+- **Observations tab:** every observation and attempt of the network, grouped by candidate and sorted by night. Each entry is marked by outcome:
+  - **reported** to the MPC, with its WAMO status when checked;
+  - **observed, not submitted**: detected or measured, or imported astrometry without a log entry;
+  - **failed**: attempted, not found, or weather;
+  - planned entries are hidden unless you tick *planned*.
+
+  Each group header gives the counts, the date range, the stations and the number of nights with detections. You can filter by outcome, station or text (candidate, observer, notes), order the candidates by ID, by most recent or by first observation, collapse groups, and see each tracklet's MPC lines. **edit** opens the entry, and **CSV** downloads the rows shown. The static report has the same tab, read-only.
 - **Header:** the station picker, the night (‹ › to step through nights, *Tonight*), and optional overrides for the limiting magnitude and minimum altitude.
 - **Ranking choice:**
   - *Planner score:* adds recovery urgency (short arc, not yet recovered, needs a second night, recently observed) and penalties (Moon, crowded field, large uncertainty).
@@ -244,7 +252,7 @@ This opens the interface in your web browser; it runs locally, and nothing is se
   - *σ ≤* shows only candidates whose 1σ position uncertainty (error-ellipse semi-major axis) is at most the chosen value. This slider is logarithmic, from fractions of an arcsecond to arcminutes.
 
   The sliders filter the station table, the most-promising table and the sky map, and *reset* clears them. They also work in the static report.
-- **Candidate table:** each row is tinted with the status colour (open, planned, attempted, recovered, reported). Use the status chips to filter, the checkbox to include objects that are too faint or not observable, and the column headers to sort.
+- **Candidate table:** each row is tinted with the status colour (open, planned, attempted, detected, reported, recovered). Use the status chips to filter, the checkbox to include objects that are too faint or not observable, and the column headers to sort.
 - **Progress panel:** status counts, log entries by station, and recent activity.
 - **Candidate panel** (click a row): altitude through the night, on a background that runs from white (day) through grey (civil, nautical and astronomical twilight, labelled C/N/A) to black (dark night). At night the background turns lighter grey where the Moon brightens the sky at the target, using the Krisciunas & Schaefer (1991) moonlit-sky model, and the legend gives the worst brightening, in mag/arcsec², while the target is observable. The panel also has an **interactive 3D orbit view** (Sun, planets, Kuiper belt, the candidate's orbit and position). Drag to rotate or tilt, scroll or pinch to zoom, shift-drag to pan; there are Top, Edge-on and Oblique presets and a fullscreen button. Below the view, a date slider (one orbital period, centred on the selected night), a calendar and a ▶ play button move the candidate and the planets in time; *night* returns to the selected night. These are two-body positions, so far from the present they are indicative only. an hourly ephemeris with uncertainties (each row has an **Aladin** link to check for bright stars nearby: it opens a page with Aladin Lite on the DSS2 colour survey, centred exactly on the predicted position, with a fine red cross at the prediction (gap ±2″, to locate it to 1–2″ when zoomed in), larger finder ticks further out, and a circle for the 3σ region. The field is 1.5× the station's field of view, or the ±3σ region if larger. The page header also has a plain Aladin Lite link), the recovery log, network astrometry and download links. It also has a form to log an observation; your observer name is remembered.
 - **Stations…:** add or edit stations (limit V, field of view, minimum altitude, σ, time zone, and coordinates if needed). **Import astrometry…:** paste measurements; the affected orbits are refitted.

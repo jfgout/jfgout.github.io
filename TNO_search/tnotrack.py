@@ -74,7 +74,7 @@ except Exception:  # pragma: no cover
     erfa = None
     HAVE_ERFA = False
 
-__version__ = "1.4.6"
+__version__ = "1.5.1"
 
 HF_BASE = "https://huggingface.co/datasets/huangzs/decam-tno-candidates/resolve/main"
 MPC_OBSCODES_URL = "https://minorplanetcenter.net/iau/lists/ObsCodes.html"
@@ -1491,8 +1491,9 @@ def log_tracklets(db, text, observer=None, cand=None, source=None, refit=True, d
                             + (f" - WARNING: {len(bad)} of the new positions rejected by the fit" if bad else ""))
         st = candidate_status(db)
         for cid in sorted(touched):
-            n = len(st[cid]["nights"])
-            msgs.append(f"{cid} is now '{st[cid]['status']}' ({n} night{'s' if n != 1 else ''} observed)")
+            n, n2 = len(st[cid]["nights"]), len(st[cid]["seen_nights"])
+            msgs.append(f"{cid} is now '{st[cid]['status']}' ({n} night{'s' if n != 1 else ''} reported"
+                        + (f", {n2 - n} more seen" if n2 > n else "") + ")")
     for g in out:
         g.pop("_obs", None)
     return dict(format=fmt, observer=observer, groups=out, messages=msgs, added=added)
@@ -1541,8 +1542,9 @@ def _refit_msgs(db, cids, new_uid=None):
     st = candidate_status(db)
     for cid in sorted(cids):
         if cid in st:
-            n = len(st[cid]["nights"])
-            msgs.append(f"{cid} is now '{st[cid]['status']}' ({n} night{'s' if n != 1 else ''} observed)")
+            n, n2 = len(st[cid]["nights"]), len(st[cid]["seen_nights"])
+            msgs.append(f"{cid} is now '{st[cid]['status']}' ({n} night{'s' if n != 1 else ''} reported"
+                        + (f", {n2 - n} more seen" if n2 > n else "") + ")")
     return msgs
 
 
@@ -2027,21 +2029,26 @@ def fit_candidate(db, cid, reject=True):
 # Recovery status
 # ----------------------------------------------------------------------------
 # open: nothing yet; planned: someone plans it; attempted: looked for, not seen;
-# reported: observed on exactly one night; recovered: observed on two or more nights.
-STATUS_RANK = {"open": 0, "planned": 1, "attempted": 2, "reported": 3, "recovered": 4}
-STATUS_COLORS = {"open": "#8a8f98", "planned": "#3b82f6", "attempted": "#f59e0b",
+# detected: seen, but nothing reported to the MPC yet; reported: reported to the MPC on exactly one night;
+# recovered: reported on two or more nights.
+STATUS_RANK = {"open": 0, "planned": 1, "attempted": 2, "detected": 3, "reported": 4, "recovered": 5}
+STATUS_COLORS = {"open": "#8a8f98", "planned": "#3b82f6", "attempted": "#f59e0b", "detected": "#06b6d4",
                  "reported": "#8b5cf6", "recovered": "#10b981"}
 STATUS_HELP = {"open": "no activity", "planned": "planned by a station", "attempted": "searched, not seen",
-               "reported": "observed on 1 night", "recovered": "observed on ≥2 nights"}
+               "detected": "seen, not reported to the MPC", "reported": "reported to the MPC on 1 night",
+               "recovered": "reported to the MPC on ≥2 nights"}
 OBSERVED_LOG = ("detected", "measured", "reported")
 
 
 def candidate_status(db):
-    """Recovery status from the log and the network astrometry.  A night counts as observed when a log entry
-    says detected/measured/reported, or when network astrometry accepted by the orbit fit exists for it."""
+    """Recovery status from the log and the network astrometry.
+    nights: nights reported to the MPC - a log entry 'reported', or network astrometry accepted by the orbit fit that
+            belongs to a 'reported' log entry or to no log entry (imported astrometry is taken as submitted);
+    seen_nights: every night with a detection (log detected/measured/reported, or any accepted astrometry).
+    recovered: >= 2 reported nights; reported: 1; detected: seen but never reported."""
     pri = db.priorities()
     asg = db.assignments()
-    st = {cid: dict(status="open", observers=set(), stations=set(), nights=set(), last_net=None, last_log=None,
+    st = {cid: dict(status="open", observers=set(), stations=set(), nights=set(), seen_nights=set(), last_net=None, last_log=None,
                     n_log=0, n_net_obs=0, priority=cid in pri, assigned=asg.get(cid, []), _act=0)
           for cid in db.candidate_ids()}
     for r in db.q("SELECT * FROM log WHERE COALESCE(deleted,0)=0 ORDER BY night"):
@@ -2056,24 +2063,31 @@ def candidate_status(db):
             s["stations"].add(r["station"])
         s["_act"] = max(s["_act"], {"planned": 1, "attempted": 2, "not_found": 2}.get(r["status"], 0))
         if r["status"] in OBSERVED_LOG and r["night"]:
-            s["nights"].add(r["night"][:10])
+            s["seen_nights"].add(r["night"][:10])
+            if r["status"] == "reported":
+                s["nights"].add(r["night"][:10])
     rejected = set()
     for r in db.q("SELECT rejected FROM orbits"):
         rejected.update(json.loads(r[0] or "[]"))
-    for r in db.q("SELECT oid, cand_id, mjd_utc, stn FROM observations WHERE source != 'dataset' AND excluded=0"):
+    for r in db.q("SELECT o.oid, o.cand_id, o.mjd_utc, o.stn, o.log_uuid, l.status AS lstatus FROM observations o "
+                  "LEFT JOIN log l ON l.uuid=o.log_uuid AND COALESCE(l.deleted,0)=0 WHERE o.source != 'dataset' AND o.excluded=0"):
         s = st.get(r["cand_id"])
         if s is None or r["oid"] in rejected:   # positions the orbit fit rejects don't count
             continue
         s["n_net_obs"] += 1
-        s["nights"].add(night_of(db, r["mjd_utc"], r["stn"]))
+        n_ = night_of(db, r["mjd_utc"], r["stn"])
+        s["seen_nights"].add(n_)
+        if r["lstatus"] is None or r["lstatus"] == "reported":
+            s["nights"].add(n_)
         s["stations"].add(r["stn"])
         s["last_net"] = max(s["last_net"] or 0, r["mjd_utc"])
     for s in st.values():
         n = len(s["nights"])
-        s["status"] = "recovered" if n >= 2 else "reported" if n == 1 else ["open", "planned", "attempted"][s.pop("_act")]
-        s.pop("_act", None)
-        if s["nights"]:
-            s["last_net"] = max(s["last_net"] or 0, iso_to_mjd(max(s["nights"])) + 1.0)
+        act = s.pop("_act")
+        s["status"] = "recovered" if n >= 2 else "reported" if n == 1 else "detected" if s["seen_nights"] else \
+            ["open", "planned", "attempted"][act]
+        if s["seen_nights"]:
+            s["last_net"] = max(s["last_net"] or 0, iso_to_mjd(max(s["seen_nights"])) + 1.0)
     pf = prior_flags(db)
     for cid, s in st.items():
         s["mpc"] = prior_flag_text(pf.get(cid))
@@ -3585,7 +3599,7 @@ def plan_night(db, site, date, lim_mag=None, min_alt=None, fov=None, sun_limit=-
         if (orb.get("arc_days") or 0) < 365 or (c.get("nights") or 99) < 6:
             score += SCORE["short_arc"]
             tags.append("short arc")
-        if st.get("status", "open") in ("open", "planned", "attempted"):
+        if st.get("status", "open") in ("open", "planned", "attempted", "detected"):
             score += SCORE["never_recovered"]
             tags.append("not yet recovered")
         nn = len(st.get("nights", ()))
@@ -4397,12 +4411,72 @@ def build_static_app(db, codes, date_arg=None, nights=1, window=30, plan_fn=None
         data["promising"][D] = promising_payload(promising_list(plans, seasons), status, D, window)
     data["wamo"] = wamo_payload(db)
     data["prior"] = prior_payload(db)
+    data["obslog"] = obslog_payload(db)
     for cid in db.candidate_ids():
         data["cands"][cid] = cand_static(db, cid, status.get(cid))
         data["psv"][cid] = export_psv(db.observations(cid), cid)
     js = json.dumps(_round_floats(_clean(data)), separators=(",", ":")).replace("</", "<\\/")
     page = GUI_HTML.replace("<title>tnotrack</title>", f"<title>TNO recovery report {base.isoformat()}</title>", 1)
     return page.replace("<script>\nconst $=", "<script>window.STATIC=" + js + ";</script>\n<script>\nconst $=", 1)
+
+
+OBS_OUTCOME = {"reported": "reported", "detected": "observed", "measured": "observed", "attempted": "failed",
+               "not_found": "failed", "weather": "failed", "planned": "planned", "astrometry": "observed"}
+
+
+def obslog_payload(db):
+    """Every observation of the network, grouped by candidate and sorted by date (log entries, plus imported
+    astrometry that has no log entry)."""
+    st = candidate_status(db)
+    npos = {r[0]: r[1] for r in db.q("SELECT log_uuid, count(*) FROM observations WHERE log_uuid IS NOT NULL "
+                                     "AND source!='dataset' AND COALESCE(excluded,0)=0 GROUP BY log_uuid")}
+    wamo = {r["log_uuid"]: dict(state=r["state"], summary=r["summary"], desig=r["desig"], at=r["queried_at"])
+            for r in db.q("SELECT * FROM wamo_checks")}
+    by = {}
+    for L in db.log_entries():
+        e = dict(uuid=L["uuid"], night=L["night"], station=L["station"], observer=L["observer"], status=L["status"],
+                 outcome=OBS_OUTCOME.get(L["status"], "other"), mag=L["mag"], lim_mag=L["lim_mag"], notes=L["notes"],
+                 tracklet=(L.get("tracklet") or "").strip("\r\n") if (L.get("tracklet") or "").strip() else None, n_pos=npos.get(L["uuid"], 0), wamo=wamo.get(L["uuid"]),
+                 updated=L["updated_at"])
+        by.setdefault(L["cand_id"], []).append(e)
+    # imported astrometry not attached to a log entry: one entry per candidate, station and night
+    loose = {}
+    for r in db.q("SELECT cand_id, stn, mjd_utc, mag, band, source FROM observations WHERE source!='dataset' "
+                  "AND log_uuid IS NULL AND COALESCE(excluded,0)=0 ORDER BY mjd_utc"):
+        night = night_of(db, r["mjd_utc"], r["stn"])           # date of the evening the night started
+        k = (r["cand_id"], (r["stn"] or "").upper(), night)
+        d = loose.setdefault(k, dict(n=0, mags=[], src=r["source"]))
+        d["n"] += 1
+        if r["mag"] is not None:
+            d["mags"].append(r["mag"])
+    for (cid, stn, night), d in loose.items():
+        same = [e for e in by.get(cid, []) if e["station"] == stn and e["night"] == night and e["outcome"] in ("observed", "reported")]
+        if same:                                   # the log already has this night: count the positions there
+            if not same[0]["n_pos"]:
+                same[0]["n_pos"] = d["n"]
+            continue
+        by.setdefault(cid, []).append(dict(uuid=None, night=night, station=stn, observer=None, status="astrometry",
+                                           outcome="observed", mag=round(float(np.mean(d["mags"])), 2) if d["mags"] else None,
+                                           lim_mag=None, notes=f"{d['n']} imported positions ({d['src']}), no log entry",
+                                           tracklet=None, n_pos=d["n"], wamo=None, updated=None))
+    flags = prior_flags(db)
+    groups = []
+    for cid, es in by.items():
+        es.sort(key=lambda e: (e["night"] or "", e["updated"] or ""))
+        c = db.candidate(cid) or {}
+        s_ = st.get(cid, {})
+        cnt = {}
+        for e in es:
+            cnt[e["outcome"]] = cnt.get(e["outcome"], 0) + 1
+        groups.append(dict(cid=cid, status=s_.get("status", "open"), priority=bool(s_.get("priority")),
+                           designation=c.get("designation"), nights=len(s_.get("nights") or []),
+                           seen=len(s_.get("seen_nights") or []),
+                           stations=sorted({e["station"] for e in es if e["station"]}), counts=cnt,
+                           first=es[0]["night"], last=es[-1]["night"], entries=es, mpc=flags.get(cid)))
+    groups.sort(key=lambda g: g["cid"])
+    return dict(groups=groups, statuses=LOG_STATUSES, colors=STATUS_COLORS,
+                outcome_colors=dict(reported="#10b981", observed="#06b6d4", failed="#f59e0b", planned="#3b82f6", other="#8a8f98"),
+                wamo_colors=WAMO_STATES)
 
 
 def progress_api(db):
@@ -4422,6 +4496,7 @@ def progress_api(db):
     return dict(counts=counts, total=len(st), by_station=sorted(by.values(), key=lambda d: d["station"]), recent=recent,
                 n_net_obs=n_net, recovered=sorted(cid for cid, s in st.items() if s["status"] == "recovered"),
                 reported=sorted(cid for cid, s in st.items() if s["status"] == "reported"),
+                detected=sorted(cid for cid, s in st.items() if s["status"] == "detected"),
                 priority=[dict(cid=cid, status=s["status"], assigned=s["assigned"]) for cid, s in sorted(st.items()) if s["priority"]],
                 assigned={code: sorted(c for c, s in st.items() if code in s["assigned"])
                           for code in sorted({a for s in st.values() for a in s["assigned"]})})
@@ -4477,6 +4552,9 @@ svg text{fill:var(--mut);font-size:10px}pre{font:12px/1.4 ui-monospace,Menlo,Con
 .empty{padding:30px;text-align:center;color:var(--mut)}
 .star{cursor:pointer;font-size:16px;color:var(--line);user-select:none;text-align:center}.star.on{color:#f5b301}
 .asg{display:inline-block;border-radius:5px;padding:0 5px;font-size:11px;border:1px solid var(--line);margin-right:2px;background:var(--card)}
+.obgrp{border:1px solid var(--line);border-radius:8px;margin:0 0 8px;overflow:hidden;background:var(--card)}
+.obhead{display:flex;align-items:center;flex-wrap:wrap;gap:4px;padding:6px 10px;cursor:pointer;user-select:none}.obtw{width:12px;display:inline-block;color:var(--mut)}
+table.obt{width:100%;margin:0}table.obt td,table.obt th{padding:3px 8px}
 .mflag{display:inline-block;color:#fff;border-radius:4px;padding:0 4px;font-size:10.5px;line-height:16px;margin-left:4px;white-space:nowrap;font-weight:600;vertical-align:1px}
 .jobbox{border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:6px 0;background:var(--card)}.jobbar{height:6px;background:var(--line);border-radius:3px;margin-top:6px;overflow:hidden}.jobbar>div{height:100%;background:var(--acc)}
 .prfiles{display:flex;flex-wrap:wrap;gap:4px 18px;margin:2px 0 8px}table.prd td,table.prd th{vertical-align:top}
@@ -4521,7 +4599,7 @@ table.trk td{white-space:normal}
 <div id="robanner"></div>
 <main>
   <section>
-    <div class="tabs"><button class="tab" data-v="station">Station plan</button><button class="tab" data-v="promising">Most promising · all stations</button><button class="tab" data-v="sky">Sky map</button><button class="tab" data-v="mpc">MPC status</button><button class="tab" data-v="prior" title="Is the candidate already known to the MPC, or in the Isolated Tracklet File?">MPC search</button></div>
+    <div class="tabs"><button class="tab" data-v="station">Station plan</button><button class="tab" data-v="promising">Most promising · all stations</button><button class="tab" data-v="sky">Sky map</button><button class="tab" data-v="obs" title="Every observation and attempt, grouped by candidate">Observations</button><button class="tab" data-v="mpc">MPC status</button><button class="tab" data-v="prior" title="Is the candidate already known to the MPC, or in the Isolated Tracklet File?">MPC search</button></div>
     <div id="summary" class="mut"></div>
     <div class="fbar" id="fbar">
       <label class="sl" title="Show only candidates at least this bright">V ≤ <b id="vval">any</b><input type="range" id="vmax" step="0.1" min="18" max="26" value="26"></label>
@@ -4547,6 +4625,17 @@ table.trk td{white-space:normal}
       <label class="chk rw"><input type="checkbox" id="wamoall"> include published</label>
       <a class="ghost" href="https://minorplanetcenter.net/wamo/" target="_blank" rel="noopener">WAMO web page ↗</a><span id="wamonote" class="small mut"></span></div>
       <div class="tablewrap"><table id="mtbl"><thead></thead><tbody></tbody></table></div></div>
+    <div id="v-obs" hidden><div class="toolbar">
+      <label class="chk" title="tracklets reported to the MPC"><input type="checkbox" class="obk" value="reported" checked> <span class="dot" style="background:#10b981"></span>reported</label>
+      <label class="chk" title="detected or measured, not (yet) submitted; imported astrometry without a log entry"><input type="checkbox" class="obk" value="observed" checked> <span class="dot" style="background:#06b6d4"></span>observed, not submitted</label>
+      <label class="chk" title="attempted, not found, clouded out"><input type="checkbox" class="obk" value="failed" checked> <span class="dot" style="background:#f59e0b"></span>failed attempts</label>
+      <label class="chk"><input type="checkbox" class="obk" value="planned"> <span class="dot" style="background:#3b82f6"></span>planned</label>
+      <select id="obstn" title="station"><option value="">all stations</option></select>
+      <input id="obq" placeholder="filter: candidate, observer, notes…" style="width:200px">
+      <select id="obsort" title="order of the candidates"><option value="cid">by candidate</option><option value="last">most recent first</option><option value="first">first observed first</option></select>
+      <button class="ghost" id="obexp" title="expand / collapse all">expand all</button>
+      <button class="ghost" id="obcsv" title="download the rows shown as a CSV file">CSV</button><span id="obnote" class="small mut"></span></div>
+      <div id="obbody"></div></div>
     <div id="v-prior" hidden><div class="toolbar"><button class="pri rw" id="prbtn" title="Compare the candidates with the MPC's known distant objects and search the Isolated Tracklet File">Search the MPC</button>
       <input class="rw" id="prcand" placeholder="all candidates" style="width:130px" title="leave empty for all candidates, or give one or more IDs (e.g. C033, C504)">
       <label class="chk rw"><input type="checkbox" id="prknown" checked> known objects</label><label class="chk rw"><input type="checkbox" id="pritf" checked> Isolated Tracklet File</label>
@@ -4583,6 +4672,7 @@ function staticApi(p,body){
   case '/api/init':return S.init;
   case '/api/progress':return S.progress;
   case '/api/wamo':return S.wamo||{candidates:[],colors:{},last:null};
+  case '/api/obslog':return S.obslog||{groups:[],statuses:[],colors:{},outcome_colors:{},wamo_colors:{}};
   case '/api/prior':return S.prior||{rows:[],flags:{},files:{},colors:{},own:[],last:null};
   case '/api/prior/status':return {running:false};
   case '/api/plan':return need((S.plans[site]||{})[date],`The night of ${date} at ${site}`);
@@ -4628,11 +4718,14 @@ async function init(){
   $('#date').min=S.dates[0];$('#date').max=S.dates[S.dates.length-1];$('#date').value=S.default_date;
   $('#lim').disabled=true;$('#minalt').disabled=true;$('#lim').title=$('#minalt').title='fixed in a snapshot';$('#ver').textContent='v'+INIT.version+' · report'}
  VIEW=LS.get(RO?'tt_view_ro':'tt_view')||(RO?'promising':'station');document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.dataset.v==VIEW));
- ['station','promising','sky','mpc','prior'].forEach(k=>$('#v-'+k).hidden=k!=VIEW);
+ ['station','promising','sky','obs','mpc','prior'].forEach(k=>$('#v-'+k).hidden=k!=VIEW);
  $('#tonight').onclick=()=>{$('#date').value='';refresh()};
  $('#rank').onchange=()=>{LS.set('tt_rank',$('#rank').value);sortKey=null;renderTable()};
  $('#showall').onchange=renderTable;$('#filter').oninput=renderTable;$('#onlypri').onchange=renderTable;$('#onlymine').onchange=renderTable;
  $('#hidempc').checked=LS.get('tt_hidempc')=='1';$('#hidempc').onchange=()=>{LS.set('tt_hidempc',$('#hidempc').checked?'1':'0');renderTable();if(PROM)renderPromising()};
+ document.querySelectorAll('.obk').forEach(c=>{const v=LS.get('tt_obk_'+c.value);if(v!=null)c.checked=v=='1';c.onchange=()=>{LS.set('tt_obk_'+c.value,c.checked?'1':'0');renderObs()}});
+ $('#obstn').onchange=renderObs;$('#obq').oninput=renderObs;$('#obsort').value=LS.get('tt_obsort')||'cid';$('#obsort').onchange=()=>{LS.set('tt_obsort',$('#obsort').value);renderObs()};
+ $('#obexp').onclick=()=>{const G=obsGroups();const all=G.every(g=>!OBCLOSED.has(g.cid));G.forEach(g=>all?OBCLOSED.add(g.cid):OBCLOSED.delete(g.cid));renderObs()};$('#obcsv').onclick=obsCSV;
  $('#prbtn').onclick=()=>runPrior();$('#prpurge').onclick=purgePrior;$('#prcand').oninput=renderPrior;$('#prcand').onkeydown=e=>{if(e.key=='Enter')runPrior()};$('#prall').onchange=renderPrior;$('#prsig').value=LS.get('tt_prsig')||(INIT.prior_max_sigma||5);
  try{PRIOR=await api('/api/prior');PFLAGS=PRIOR.flags||{}}catch(e){}
  $('#wamobtn').onclick=wamoCheck;$('#stbtn').onclick=openStations;$('#impbtn').onclick=openImport;$('#trkbtn').onclick=openTracklet;
@@ -4648,10 +4741,10 @@ function fillStations(){const sel=$('#station');const cur=sel.value||LS.get('tt_
  const r=$('#replink');r.href='/report.html?site='+encodeURIComponent(INIT.stations.map(s=>s.code).join(','))}
 async function refresh(){await Promise.all([loadPlan(),loadProgress()]);await loadView();if(SEL&&$('#drawer').classList.contains('open'))openCand(SEL);
  if(!RO)$('#replink').href='/report.html?'+new URLSearchParams({site:INIT.stations.map(s=>s.code).join(','),date:$('#date').value})}
-function fbarVis(){const m=VIEW==='mpc'||VIEW==='prior';$('#fbar').style.display=m?'none':'';$('#summary').style.display=m?'none':''}
+function fbarVis(){const m=VIEW==='mpc'||VIEW==='prior'||VIEW==='obs';$('#fbar').style.display=m?'none':'';$('#summary').style.display=m?'none':''}
 function setView(v){VIEW=v;LS.set(RO?'tt_view_ro':'tt_view',v);document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.dataset.v==v));
- ['station','promising','sky','mpc','prior'].forEach(k=>$('#v-'+k).hidden=k!=v);loadView()}
-async function loadView(){fbarVis();if(VIEW=='promising')await loadPromising();else if(VIEW=='sky')await loadSky();else if(VIEW=='mpc')await loadMPC();else if(VIEW=='prior')await loadPrior()}
+ ['station','promising','sky','obs','mpc','prior'].forEach(k=>$('#v-'+k).hidden=k!=v);loadView()}
+async function loadView(){fbarVis();if(VIEW=='promising')await loadPromising();else if(VIEW=='sky')await loadSky();else if(VIEW=='mpc')await loadMPC();else if(VIEW=='prior')await loadPrior();else if(VIEW=='obs')await loadObs()}
 let WAMO=null;const WOPEN=new Set();
 async function loadMPC(){try{WAMO=await api('/api/wamo')}catch(e){$('#wamonote').textContent='Error: '+e.message;return}renderMPC()}
 function wbadge(ch){const st=ch?ch.state:'unchecked',c=(WAMO&&WAMO.colors[st])||'#9aa0a6';return `<span class="pill" style="background:${c}">${esc(st.replace('_',' '))}</span>`}
@@ -4675,6 +4768,49 @@ function copyLines(u){let t='';for(const g of WAMO.candidates)for(const e of g.e
 async function wamoCheck(){const b=$('#wamobtn');b.disabled=true;$('#wamonote').innerHTML='<span class="spin"></span>Asking the MPC…';
  try{const r=await api('/api/wamo/check',{all:$('#wamoall').checked});toast(r.messages[0]||'Done')}catch(e){toast(e.message,true);$('#wamonote').textContent='WAMO: '+e.message}
  b.disabled=false;await loadMPC();loadProgress()}
+let OBS=null;const OBCLOSED=new Set(),OBTRK=new Set();
+const OUTLBL={reported:'reported',observed:'observed, not submitted',failed:'failed',planned:'planned',other:'other'};
+const STLBL={reported:'reported to the MPC',detected:'detected',measured:'measured',attempted:'attempted',not_found:'not found',weather:'weather',planned:'planned',astrometry:'imported astrometry'};
+async function loadObs(){try{OBS=await api('/api/obslog')}catch(e){$('#obnote').textContent='Error: '+e.message;return}
+ const sel=$('#obstn'),cur=sel.value,stns=[...new Set(OBS.groups.flatMap(g=>g.stations))].sort();
+ sel.innerHTML='<option value="">all stations</option>'+stns.map(s=>`<option${s==cur?' selected':''}>${esc(s)}</option>`).join('');renderObs()}
+function obsFilter(){const k=new Set([...document.querySelectorAll('.obk')].filter(c=>c.checked).map(c=>c.value)),stn=$('#obstn').value,q=$('#obq').value.trim().toLowerCase();
+ return e=>k.has(e.outcome)&&(!stn||e.station==stn)}
+function obsGroups(){if(!OBS)return[];const F=obsFilter(),q=$('#obq').value.trim().toLowerCase();
+ let G=OBS.groups.map(g=>{const cidHit=!q||g.cid.toLowerCase().includes(q)||(g.designation||'').toLowerCase().includes(q);
+  const es=g.entries.filter(F).filter(e=>cidHit||[e.observer,e.notes,e.station,e.night].some(x=>(x||'').toLowerCase().includes(q)));return Object.assign({},g,{shown:es})}).filter(g=>g.shown.length);
+ const o=$('#obsort').value;if(o=='last')G.sort((a,b)=>(b.shown[b.shown.length-1].night||'').localeCompare(a.shown[a.shown.length-1].night||''));
+ else if(o=='first')G.sort((a,b)=>(a.shown[0].night||'').localeCompare(b.shown[0].night||''));return G}
+function renderObs(){if(!OBS)return;const G=obsGroups(),OC=OBS.outcome_colors,nE=G.reduce((a,g)=>a+g.shown.length,0);
+ const tot={};G.forEach(g=>g.shown.forEach(e=>tot[e.outcome]=(tot[e.outcome]||0)+1));
+ $('#obnote').innerHTML=`${G.length} candidate${G.length==1?'':'s'} · ${nE} entr${nE==1?'y':'ies'}`+(Object.keys(tot).length?' · '+Object.entries(tot).map(([k,v])=>`<span class="dot" style="background:${OC[k]}"></span>${v} ${OUTLBL[k]}`).join(' · '):'');
+ $('#obexp').textContent=G.length&&G.every(g=>!OBCLOSED.has(g.cid))?'collapse all':'expand all';
+ if(!G.length){$('#obbody').innerHTML=`<div class="empty" style="padding:20px">${OBS.groups.length?'Nothing matches the filters.':'No observation logged yet.'}</div>`;return}
+ let h='';for(const g of G){const c=COLORS[g.status]||'#888',open=!OBCLOSED.has(g.cid),cnt={};g.shown.forEach(e=>cnt[e.outcome]=(cnt[e.outcome]||0)+1);
+  h+=`<div class="obgrp" style="border-left:4px solid ${c}"><div class="obhead" onclick="obToggle('${esc(g.cid)}')" style="background:${tint(c,.10)}">
+   <span class="obtw">${open?'▾':'▸'}</span> <b>${esc(g.cid)}</b>${g.priority?' ★':''} ${pill(g.status)}${mpcBadge(g.cid)}${g.designation?` <span class="small mut">${esc(g.designation)}</span>`:''}
+   <span class="small" style="margin-left:10px">${Object.entries(cnt).map(([k,v])=>`<span class="dot" style="background:${OC[k]}"></span>${v} ${OUTLBL[k]}`).join(' · ')}</span>
+   <span class="small mut" style="margin-left:10px">${esc(g.shown[0].night||'')}${g.shown.length>1?' → '+esc(g.shown[g.shown.length-1].night||''):''} · ${esc([...new Set(g.shown.map(e=>e.station))].join(', '))}${g.nights?` · ${g.nights} night${g.nights==1?'':'s'} reported`:''}${g.seen>g.nights?` · ${g.seen-g.nights} more night${g.seen-g.nights==1?'':'s'} seen, not reported`:''}</span>
+   <a class="small" style="margin-left:auto;cursor:pointer" onclick="event.stopPropagation();openCand('${esc(g.cid)}')">details ›</a></div>`;
+  if(open){h+=`<table class="small obt"><tr><th>Night (UT)</th><th>Stn</th><th>Observer</th><th>Outcome</th><th class="num">Mag</th><th class="num" title="limiting magnitude">Lim</th><th class="num" title="positions measured">Pos.</th><th title="what the MPC did with the tracklet (WAMO, tab MPC status)">MPC</th><th>Notes</th><th></th></tr>`;
+   for(const e of g.shown){const W=e.wamo,wc=W?(OBS.wamo_colors[W.state]||'#888'):null,tk=e.uuid&&OBTRK.has(e.uuid);
+    h+=`<tr><td style="white-space:nowrap">${esc(e.night||'')}</td><td>${esc(e.station||'')}</td><td>${esc(e.observer||'')}</td>
+     <td style="white-space:nowrap"><span class="dot" style="background:${OC[e.outcome]||'#888'}"></span>${esc(STLBL[e.status]||e.status)}</td>
+     <td class="num">${e.mag==null?'':f(e.mag,1)}</td><td class="num">${e.lim_mag==null?'':f(e.lim_mag,1)}</td><td class="num">${e.n_pos||''}</td>
+     <td>${W?`<span class="mflag" style="margin-left:0;background:${wc}" title="${esc(W.summary||'')}${W.at?' (checked '+esc(W.at.slice(0,10))+')':''}">${esc(W.state.replace('_',' '))}</span>${W.desig?' '+esc(W.desig):''}`:(e.status=='reported'?'<span class="small mut">not checked</span>':'')}</td>
+     <td style="white-space:normal;max-width:380px">${esc(e.notes||'')}</td>
+     <td style="white-space:nowrap">${e.tracklet?`<button class="ghost small" style="padding:0 6px" onclick="obTrk('${e.uuid}')" title="the MPC lines">${tk?'▾':'▸'} tracklet</button>`:''}${e.uuid&&!RO?` <button class="ghost small rw" style="padding:0 6px" onclick="obEdit('${esc(g.cid)}','${e.uuid}')" title="edit this entry">edit</button>`:''}</td></tr>`;
+    if(tk)h+=`<tr><td></td><td colspan="9"><pre class="small" style="margin:0 0 4px">${esc(e.tracklet)}</pre></td></tr>`}
+   h+='</table>'}
+  h+='</div>'}
+ $('#obbody').innerHTML=h}
+function obToggle(c){OBCLOSED.has(c)?OBCLOSED.delete(c):OBCLOSED.add(c);renderObs()}
+function obTrk(u){OBTRK.has(u)?OBTRK.delete(u):OBTRK.add(u);renderObs()}
+async function obEdit(cid,u){await openCand(cid);openLogEdit(u)}
+function obsCSV(){const G=obsGroups(),q=v=>{v=v==null?'':String(v);return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v};
+ const L=[['candidate','status','night_ut','station','observer','outcome','log_status','mag','lim_mag','positions','mpc_state','notes'].join(',')];
+ G.forEach(g=>g.shown.forEach(e=>L.push([g.cid,g.status,e.night,e.station,e.observer,OUTLBL[e.outcome],e.status,e.mag,e.lim_mag,e.n_pos,e.wamo?e.wamo.state:'',e.notes].map(q).join(','))));
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([L.join('\n')+'\n'],{type:'text/csv'}));a.download='tnotrack_observations.csv';document.body.appendChild(a);a.click();a.remove()}
 let PRIOR=null,PFLAGS={},PPOLL=null,PWAS=false,PFOCUS=new Set();const POPEN=new Set();
 const mpcLink=d=>`<a href="${(PRIOR&&PRIOR.object_url)||'https://minorplanetcenter.net/db_search/show_object?object_id='}${encodeURIComponent(d)}" target="_blank" rel="noopener" title="the object at the MPC">${esc(d)}</a>`;
 const pbadge=(k,txt,tip)=>`<span class="mflag" style="margin-left:0;background:${((PRIOR&&PRIOR.colors)||{})[k]||'#888'}${k=='match'?';color:#222':''}" title="${esc(tip||'')}">${esc(txt||k)}</span>`;
@@ -4855,7 +4991,7 @@ async function loadProgress(){
  const P=await api('/api/progress');const tot=P.total||1;
  $('#bar').innerHTML=INIT.statuses.map(s=>P.counts[s]?`<div title="${s}: ${P.counts[s]}" style="width:${100*P.counts[s]/tot}%;background:${COLORS[s]}"></div>`:'').join('');
  $('#legend').innerHTML=INIT.statuses.map(s=>`<span title="${esc(INIT.status_help[s])}"><span class="dot" style="background:${COLORS[s]}"></span>${s} <b>${P.counts[s]}</b></span>`).join('');
- $('#netobs').innerHTML=`${P.total} candidates · ${P.n_net_obs} network observations`+(P.recovered.length?`<br>recovered (≥2 nights): ${P.recovered.map(c=>`<a onclick="openCand('${esc(c)}')">${esc(c)}</a>`).join(', ')}`:'')+(P.reported.length?`<br>reported (1 night): ${P.reported.map(c=>`<a onclick="openCand('${esc(c)}')">${esc(c)}</a>`).join(', ')}`:'');
+ $('#netobs').innerHTML=`${P.total} candidates · ${P.n_net_obs} network observations`+(P.recovered.length?`<br>recovered (≥2 nights): ${P.recovered.map(c=>`<a onclick="openCand('${esc(c)}')">${esc(c)}</a>`).join(', ')}`:'')+(P.reported.length?`<br>reported (1 night): ${P.reported.map(c=>`<a onclick="openCand('${esc(c)}')">${esc(c)}</a>`).join(', ')}`:'')+((P.detected||[]).length?`<br>detected, not reported: ${P.detected.map(c=>`<a onclick="openCand('${esc(c)}')">${esc(c)}</a>`).join(', ')}`:'');
  const chip=(c,st)=>`<a class="pill" style="background:${COLORS[st]};cursor:pointer;margin:1px" onclick="openCand('${esc(c)}')" title="${esc(st)}">${esc(c)}</a>`;
  $('#prilist').innerHTML=P.priority.length?P.priority.map(x=>chip(x.cid,x.status)+(x.assigned.length?`<span class="small mut">→${esc(x.assigned.join(','))}</span> `:'<span class="small warn" title="not assigned">→?</span> ')).join(''):'<div class="mut small">None flagged — click ★ in the table.</div>';
  const stOf={};PLAN&&PLAN.rows.forEach(r=>stOf[r.cid]=r.status);
@@ -4863,7 +4999,7 @@ async function loadProgress(){
  const grp=[['Planned',['planned']],['Tried',['attempted','not_found','weather']],['Found',['detected','measured']],['Reported',['reported']]];
  $('#bystation').innerHTML=P.by_station.length?`<table class="small"><tr><th>Stn</th>${grp.map(([g,ks])=>`<th class="num" title="${ks.join(', ')}">${g}</th>`).join('')}<th class="num" title="distinct candidates">Objs</th></tr>`+
   P.by_station.map(s=>`<tr><td><b>${esc(s.station)}</b></td>${grp.map(([g,ks])=>`<td class="num">${ks.reduce((a,k)=>a+(s[k]||0),0)||''}</td>`).join('')}<td class="num">${s.candidates||''}</td></tr>`).join('')+'</table>':'<div class="mut small">No log entries yet.</div>';
- $('#recent').innerHTML=P.recent.length?P.recent.map(L=>`<li><span class="dot" style="background:${COLORS[{detected:'reported',measured:'reported',not_found:'attempted',weather:'open'}[L.status]||L.status]||'#888'}"></span>
+ $('#recent').innerHTML=P.recent.length?P.recent.map(L=>`<li><span class="dot" style="background:${COLORS[{measured:'detected',not_found:'attempted',weather:'open'}[L.status]||L.status]||'#888'}"></span>
   <a onclick="openCand('${esc(L.cand_id)}')">${esc(L.cand_id)}</a> ${esc(L.status)} · ${esc(L.night)} · ${esc(L.station||'')} ${esc(L.observer||'')}</li>`).join(''):'<li class="mut">Nothing yet.</li>'}
 function closeDrawer(){$('#drawer').classList.remove('open');SEL=null;document.querySelectorAll('#tbl tr.sel').forEach(t=>t.classList.remove('sel'))}
 // ---- orbit diagram (two-body, heliocentric ecliptic J2000; planets from JPL mean elements) ----
@@ -5257,6 +5393,8 @@ def serve(db, host="127.0.0.1", port=8765, open_browser=False, window_days=30):
                     return self._json(dict(svg=sky_payload(site, rows, meta, candidate_status(db))))
                 if u.path == "/api/wamo":
                     return self._json(wamo_payload(db))
+                if u.path == "/api/obslog":
+                    return self._json(obslog_payload(db))
                 if u.path == "/api/prior":
                     return self._json(prior_payload(db))
                 if u.path == "/api/prior/status":

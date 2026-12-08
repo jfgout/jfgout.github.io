@@ -10,6 +10,7 @@ It does the following:
 - **Plans a night** at one or more sites. Candidates are ranked by hours above your minimum altitude in darkness, magnitude margin against each station's limit, short arc, recovery status, needing a second night, Moon, galactic crowding, and whether the 3σ region fits in the field.
 - **Keeps a recovery log** of who tried, detected, measured or reported which object, on which night and from which station. You can log the **MPC 80-column tracklets you send to the MPC** directly.
 - **Coordinates the network:** flag **priority targets** and **assign targets to stations**. Collaborators can merge each other's logs, flags and assignments.
+- **Searches the MPC's files** (`mpcsearch`) for each candidate: is it already a known, designated object, and does the **Isolated Tracklet File** hold unlinked observations of it from other stations? Matches are flagged everywhere.
 - **Graphical interface** (`gui`): pick a station and a night, then see the candidates ranked and colour-coded by recovery status, along with overall progress. Click a candidate for its altitude chart, tonight's ephemeris and its log, and to record an observation. You can also edit stations and paste astrometry there.
 - **Writes a static HTML report:** a read-only copy of the interface in one file that works offline, so you can email it to your partners or post it.
 
@@ -124,6 +125,73 @@ python tnotrack.py log rm 4ef0                                  # delete entry a
 
 Edits and deletions travel with `log export` / `log import`. A partner's copy updates the entry and its positions, a deleted entry disappears there too, and the affected orbits are refitted.
 
+## Is a candidate already at the MPC? (MPC search)
+
+```
+python tnotrack.py mpcsearch                  # first run downloads Distant.txt and the ITF, then searches everything
+python tnotrack.py mpcsearch --show           # stored results only (add --all for every candidate, --details for the MPC lines)
+python tnotrack.py mpcsearch C504 --details   # one candidate, with every match
+python tnotrack.py mpcsearch --download       # fetch fresh copies of both files first
+python tnotrack.py mpcsearch --known-only     # or --itf-only
+python tnotrack.py mpcsearch --resume         # continue an interrupted search (Ctrl-C keeps what is done)
+python tnotrack.py mpcsearch --max-sigma 2    # search the ITF only where the prediction is good to 2' (1σ)
+python tnotrack.py mpcsearch C030 --purge     # delete stored results (of these candidates, or all without IDs)
+python tnotrack.py mpcsearch --purge-files    # ... and the downloaded files and ITF index too
+```
+
+The search has two parts.
+
+**Known objects.** The candidate's own positions (dataset and network) are compared with every orbit in the MPC's [Distant.txt](https://www.minorplanetcenter.net/iau/MPCORB/Distant.txt) (TNOs, Centaurs, scattered-disk objects, updated daily). A fast two-body pass keeps the known objects within 1.5° of the candidate at the start, middle and end of its arc, plus any with a very similar orbit. Each is then propagated with the same N-body model as the fits, with light time and the observer's position, to every one of the candidate's observation times. The result is one of:
+
+| Result | Meaning |
+|---|---|
+| identified | a near-perfect fit: rms ≤ 10″ (`--id-tol`), and ≤ 3″ for an orbit with U = 0 |
+| linked | the known object's MPC orbit is poor, but **one orbit fits both the candidate's positions and the object's published observations**: candidate residuals ≤ 1″ rms, MPC observations ≤ 2″, almost none rejected. On top of that, the joint orbit must agree with the candidate's own orbit within 5σ, cover at least four nights, and be bound with q > 5 au |
+| no fit | shortlisted, but no orbit fits both sets of observations: a different object |
+| unchecked | shortlisted, but the MPC observations could not be fetched (network): not flagged |
+| near | nearby in the sky, positions don't fit: a different object (shown for information) |
+
+Only *identified* and *linked* flag a candidate (**= designation**).
+
+How a known object gets shortlisted for the joint fit: its orbit must be poor enough to explain the offset at the candidate's dates, and the candidate's positions must follow its motion. The offset limit is twice the drift per decade given by its U value (U=2: 39″, U=4: 13′, U=6: 2°, capped at 2°), scaled by the time between the candidate's positions and the years the object was observed (*Gap yr*, at least 0.3 yr). The shape test requires the rms left after removing a constant offset and a linear drift to be at most 20″ or 1% of the offset. For each shortlisted object (at most two per candidate), the program downloads the object's observations from the MPC's get-obs service, keeps them for a week in `tnotrack_data/mpc/obs/`, and fits one orbit through both sets of observations. `--no-link` skips this, leaving such objects *unchecked*.
+
+The orbit-similarity value D (Southworth–Hawkins, with the perihelion term made relative, Δq/q) is shown for information only. `--distant MPCORB.DAT.gz` uses the full MPC orbit file instead (objects with q > 5 au).
+
+**Isolated Tracklet File (ITF).** The [ITF](https://www.minorplanetcenter.net/iau/ITF/itf.txt.gz) holds the tracklets the MPC could not link to any object, mostly from the large surveys. It's a big download (a few hundred MB, millions of lines). The program reads it once and keeps an index of the slow movers: tracklets moving at most 10″/h (`--max-rate`), plus single positions. For each candidate with a fitted orbit it then:
+
+1. Finds the years in which the prediction is usable: the 1σ uncertainty must be at most 5′ (`--max-sigma`, in arcmin; also a field in the tab). A short-arc candidate is therefore searched only near its own arc. A candidate that is too uncertain everywhere is skipped and marked *too uncertain*.
+2. Predicts the geocentric position and its uncertainty ellipse (from the fit's covariance) at the time of every indexed tracklet in those years.
+3. Keeps the tracklets inside the 4σ ellipse, with a 2″ floor for ITF astrometry, that move at the predicted rate and direction, within the tracklet's own precision.
+4. Refits the orbit with each of the best three (`--verify`) added. A real match fits: tracklet residuals of a few arcseconds at most, with the orbit's rms almost unchanged. A chance alignment is rejected by the fit. A fit only counts as a confirmation (**fits**) where the prediction was better than 1′. Where it was more uncertain, any nearby tracklet can be fitted, so the match stays a lead (**ITF ?**), with a note.
+
+Each candidate has a time limit (90 s, `--timeout`), and each refit has 20 s. The candidates are searched in a separate worker process. If a candidate doesn't finish in time, or gets stuck anywhere, even inside a numerical library, the worker is stopped and replaced. The candidate is then marked *timed out*, the search moves on, and a line is printed in the terminal where the program runs. Starting the worker takes a few seconds. Set the environment variable `TNOTRACK_INPROCESS=1` to search without it. ITF lines dated before 1950 or after next year are ignored.
+
+Each tracklet found is one of:
+
+| Kind | Meaning |
+|---|---|
+| match, **fits** | another station's tracklet that fits the orbit: the candidate was observed and reported before, unlinked |
+| match, no fit / unconfirmed | inside the ellipse and moving right, but the refit rejects it (or wasn't tried) |
+| yours | from one of your stations: the configured stations, the stations in your log and in your imported astrometry (add others with `--own W99,X12`) |
+| team | at the same times as the dataset's own positions: the discovery team's submission |
+
+**Discovery credit.** Under the MPC's rules ([MPEC 2010-U20](https://rankinstudio.com/Asteroid_Discovery_Credit_MPEC_2010-U20)), the discovery opposition is the earliest one with observations on at least two nights. Credit goes to whoever submitted the first observations at that opposition, and a single-night ITF tracklet counts once the opposition has a second night. The program groups each candidate's ITF tracklets (other stations, yours and the team's) by opposition and counts their nights, i.e. groups more than 12 h apart:
+
+| Credit | Meaning |
+|---|---|
+| ok | at most one night at every earlier opposition |
+| likely taken | an opposition before yours has two nights of confirmed ITF tracklets (refit, or the team's own positions): it would be the discovery opposition, and the note names the first observer there |
+| at risk | two nights at an earlier opposition, but not all confirmed; or another station's ITF tracklet at **your** opposition, observed before your first night |
+| yours | the earliest two-night opposition comes from your own stations |
+
+"Your opposition" is the one of your network's first observation of the candidate, or of today if you haven't observed it yet. Submission times aren't public, so the observation dates stand in for them. Candidates that are *likely taken* or *at risk* get a **credit ✗** or **credit ?** badge, and ▸ in the MPC search tab shows the tracklets and nights for each opposition. Up to six ITF matches per candidate are now confirmed by a refit (`--verify`), so that both nights of an opposition can be checked.
+
+The magnitude difference from the prediction (ΔV, with rough band corrections) is shown as a warning only. The *Searchable* column gives the years in which the prediction is good enough to search, with the 4σ ellipse inside 3°. A short-arc candidate can't be searched far from its arc.
+
+**Flags.** A candidate that is the same object as a known one (*identified* or *linked*) gets a red **= designation** badge. Tracklets from other stations that fit add **ITF ✓n**, and unconfirmed ones **ITF ?n**. Yours and the team's don't flag a candidate. The badges appear in the station table, the most-promising table, the candidate panel and the static report. `cand list` has an *MPC search* column, and `plan` adds an "MPC …" note. **hide MPC matches** (station tab) hides the identified candidates and those with fitting ITF tracklets.
+
+In the interface, the **MPC search** tab has a **Search the MPC** button. Leave the box next to it empty to search all candidates, or type one or more IDs (`C033, C504`). The table then shows just those candidates, with or without matches, and the candidates just searched are outlined. **Clear results…** deletes the stored results of the candidates in the box, or of all of them. When clearing everything, it also offers to delete the downloaded files. The search runs in the background with a progress bar and a **Cancel** button, so you can keep working. Cancelling keeps the results of the candidates already done, and **skip candidates already searched** continues from there. **↻** on a row, or **Search the MPC for …** in the candidate panel, searches that one candidate again. The tab shows the files in use, your stations, and a row per candidate with matches. **▸** opens every known object and ITF tracklet found, with its offset, significance, rate, refit result and the MPC lines. Designations link to the MPC database page. Expect well under a minute for the known-object search. The first ITF search spends most of its time downloading and indexing the file, and later searches reuse the index.
+
 ## Priority targets and station assignments
 
 ```
@@ -165,7 +233,7 @@ python tnotrack.py gui
 
 This opens the interface in your web browser; it runs locally, and nothing is sent anywhere. It has:
 
-- **Three tabs:** *Station plan* (the ranked list for the chosen station and night), *Most promising · all stations*, and *Sky map*.
+- **Five tabs:** *Station plan* (the ranked list for the chosen station and night), *Most promising · all stations*, *Sky map*, *MPC status* (what the MPC did with your tracklets, via WAMO) and *MPC search* (known objects and the Isolated Tracklet File).
 - **Header:** the station picker, the night (‹ › to step through nights, *Tonight*), and optional overrides for the limiting magnitude and minimum altitude.
 - **Ranking choice:**
   - *Planner score:* adds recovery urgency (short arc, not yet recovered, needs a second night, recently observed) and penalties (Moon, crowded field, large uncertainty).
@@ -178,7 +246,7 @@ This opens the interface in your web browser; it runs locally, and nothing is se
   The sliders filter the station table, the most-promising table and the sky map, and *reset* clears them. They also work in the static report.
 - **Candidate table:** each row is tinted with the status colour (open, planned, attempted, recovered, reported). Use the status chips to filter, the checkbox to include objects that are too faint or not observable, and the column headers to sort.
 - **Progress panel:** status counts, log entries by station, and recent activity.
-- **Candidate panel** (click a row): altitude through the night, on a background that runs from white (day) through grey (civil, nautical and astronomical twilight, labelled C/N/A) to black (dark night). At night the background turns lighter grey where the Moon brightens the sky at the target, using the Krisciunas & Schaefer (1991) moonlit-sky model, and the legend gives the worst brightening, in mag/arcsec², while the target is observable. The panel also has an **interactive 3D orbit view** (Sun, planets, Kuiper belt, the candidate's orbit and position). Drag to rotate or tilt, scroll or pinch to zoom, shift-drag to pan; there are Top, Edge-on and Oblique presets and a fullscreen button. Below the view, a date slider (one orbital period, centred on the selected night), a calendar and a ▶ play button move the candidate and the planets in time; *night* returns to the selected night. These are two-body positions, so far from the present they are indicative only. an hourly ephemeris with uncertainties (each row has an **Aladin** link to check for bright stars nearby: it opens a page with Aladin Lite on the DSS2 colour survey, centred exactly on the predicted position, with a red cross at the prediction and a circle for the 3σ region. The field is 1.5× the station's field of view, or the ±3σ region if larger. The page header also has a plain Aladin Lite link), the recovery log, network astrometry and download links. It also has a form to log an observation; your observer name is remembered.
+- **Candidate panel** (click a row): altitude through the night, on a background that runs from white (day) through grey (civil, nautical and astronomical twilight, labelled C/N/A) to black (dark night). At night the background turns lighter grey where the Moon brightens the sky at the target, using the Krisciunas & Schaefer (1991) moonlit-sky model, and the legend gives the worst brightening, in mag/arcsec², while the target is observable. The panel also has an **interactive 3D orbit view** (Sun, planets, Kuiper belt, the candidate's orbit and position). Drag to rotate or tilt, scroll or pinch to zoom, shift-drag to pan; there are Top, Edge-on and Oblique presets and a fullscreen button. Below the view, a date slider (one orbital period, centred on the selected night), a calendar and a ▶ play button move the candidate and the planets in time; *night* returns to the selected night. These are two-body positions, so far from the present they are indicative only. an hourly ephemeris with uncertainties (each row has an **Aladin** link to check for bright stars nearby: it opens a page with Aladin Lite on the DSS2 colour survey, centred exactly on the predicted position, with a fine red cross at the prediction (gap ±2″, to locate it to 1–2″ when zoomed in), larger finder ticks further out, and a circle for the 3σ region. The field is 1.5× the station's field of view, or the ±3σ region if larger. The page header also has a plain Aladin Lite link), the recovery log, network astrometry and download links. It also has a form to log an observation; your observer name is remembered.
 - **Stations…:** add or edit stations (limit V, field of view, minimum altitude, σ, time zone, and coordinates if needed). **Import astrometry…:** paste measurements; the affected orbits are refitted.
 
 `python tnotrack.py gui --host 0.0.0.0` makes it reachable by others on your local network, at `http://<your computer's address>:8765`. `serve` is the same thing without opening a browser.

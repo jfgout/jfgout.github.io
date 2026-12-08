@@ -16,6 +16,8 @@ What it does
   * a static HTML progress report that opens with the most promising candidates
   * a graphical interface (`gui`): pick a station and night, see the ranked
     candidates, progress, details, and log observations with a click
+  * an MPC search (`mpcsearch`): is a candidate already a known (designated) object,
+    or are there unlinked tracklets of it in the MPC's Isolated Tracklet File?
 
 Requirements: Python 3.9+, numpy, scipy.  Optional: pyerfa (`pip install pyerfa`)
 gives a more accurate Earth/planet ephemeris (km-level instead of ~thousands of km);
@@ -31,12 +33,14 @@ Quick start
   python tnotrack.py log add C504 --site W05 --observer "Your Name" --status detected
   python tnotrack.py import my_astrometry.psv      # ADES PSV/XML or MPC 80-column
   python tnotrack.py report --out progress.html
+  python tnotrack.py mpcsearch            # known objects + Isolated Tracklet File (large download)
   python tnotrack.py gui                  # graphical interface in your browser
 Run `python tnotrack.py -h` or `python tnotrack.py <command> -h` for all options.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import datetime as dt
 import html
@@ -63,12 +67,14 @@ from scipy.interpolate import CubicSpline
 
 try:  # optional, more accurate Earth & planets
     import erfa  # pyerfa
+    import warnings
+    warnings.filterwarnings("ignore", category=getattr(erfa, "ErfaWarning", Warning), module="erfa")
     HAVE_ERFA = True
 except Exception:  # pragma: no cover
     erfa = None
     HAVE_ERFA = False
 
-__version__ = "1.3"
+__version__ = "1.4.6"
 
 HF_BASE = "https://huggingface.co/datasets/huangzs/decam-tno-candidates/resolve/main"
 MPC_OBSCODES_URL = "https://minorplanetcenter.net/iau/lists/ObsCodes.html"
@@ -516,7 +522,36 @@ PTAB = PlanetTable()
 # ----------------------------------------------------------------------------
 # Orbit propagation (heliocentric, Sun + 4 giant planets)
 # ----------------------------------------------------------------------------
+class SearchAbort(Exception):
+    """Raised inside a long computation when the user cancels it ("cancelled") or its time is up ("timeout")."""
+
+
+_TL = threading.local()          # per-thread cancel event and deadline (only the MPC search sets them)
+
+
+def abort_check():
+    ev = getattr(_TL, "cancel", None)
+    if ev is not None and ev.is_set():
+        raise SearchAbort("cancelled")
+    dl = getattr(_TL, "deadline", None)
+    if dl is not None and time.time() > dl:
+        raise SearchAbort("timeout")
+
+
+@contextlib.contextmanager
+def time_budget(seconds):
+    """Limit the computations of this thread to `seconds` (nested budgets keep the earliest deadline)."""
+    old = getattr(_TL, "deadline", None)
+    new = time.time() + seconds if seconds else None
+    _TL.deadline = min(x for x in (old, new) if x is not None) if (old is not None or new is not None) else None
+    try:
+        yield
+    finally:
+        _TL.deadline = old
+
+
 def _rhs(t, y, planets):
+    abort_check()
     Y = y.reshape(-1, 6)
     r = Y[:, :3]
     rr = np.sqrt(np.einsum("ij,ij->i", r, r))
@@ -936,7 +971,7 @@ class DB:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.con = sqlite3.connect(str(self.path), check_same_thread=False, timeout=30)
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(SCHEMA)
+        self.con.executescript(SCHEMA + PRIOR_SCHEMA)
         self.lock = threading.RLock()
         self._sites = {}
         self._migrate()
@@ -945,7 +980,9 @@ class DB:
         """Add columns introduced after version 1.0 to existing databases."""
         added = set()
         for table, col, typ in (("log", "tracklet", "TEXT"), ("candidates", "priority_updated_at", "TEXT"),
-                                ("observations", "log_uuid", "TEXT"), ("log", "deleted", "INTEGER DEFAULT 0")):
+                                ("observations", "log_uuid", "TEXT"), ("log", "deleted", "INTEGER DEFAULT 0"),
+                                ("prior_known", "gap_yr", "REAL"), ("prior_known", "link_rms", "REAL"),
+                                ("prior_known", "link_note", "TEXT"), ("prior_known", "n_mpc_obs", "INTEGER")):
             cols = {r[1] for r in self.con.execute(f"PRAGMA table_info({table})")}
             if col not in cols:
                 self.con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
@@ -956,6 +993,18 @@ class DB:
                     stn = (o.get("stn") if o.get("stn") not in (None, "500") else L["station"]) or "500"
                     self.con.execute("UPDATE observations SET log_uuid=? WHERE cand_id=? AND stn=? AND tkey=? AND source!='dataset'",
                                      (L["uuid"], L["cand_id"], stn.upper(), int(round(o["mjd_utc"] * 864000))))
+        if (self.get_meta("prior_known_rule") or "") not in ("5", "6"):       # stricter known-object rule (v1.4.4)
+            span = {r[0]: (r[1], r[2]) for r in self.con.execute(
+                "SELECT cand_id, min(mjd_utc), max(mjd_utc) FROM observations WHERE excluded=0 GROUP BY cand_id")}
+            for r in self.con.execute("SELECT rowid, rms, off_ra, off_dec, rms_dm, U, arc, last_obs, cand_id FROM prior_known").fetchall():
+                gap = known_arc_gap(r[6], r[7], *span[r[8]]) if r[8] in span else None
+                self.con.execute("UPDATE prior_known SET kind=?, gap_yr=? WHERE rowid=?",
+                                 (known_kind(r[1], math.hypot(r[2] or 0, r[3] or 0), r[4] or 0, r[5], gap_yr=gap), gap, r[0]))
+            self.set_meta("prior_known_rule", "5")
+        if (self.get_meta("prior_known_rule") or "") == "5":      # v1.4.5: 'possible' must be confirmed by a joint fit
+            self.con.execute("UPDATE prior_known SET kind='unchecked', link_note='found before joint fits were available: search again' "
+                             "WHERE kind='possible'")
+            self.set_meta("prior_known_rule", "6")
         self.con.commit()
 
     def q(self, sql, args=()):
@@ -2025,12 +2074,1393 @@ def candidate_status(db):
         s.pop("_act", None)
         if s["nights"]:
             s["last_net"] = max(s["last_net"] or 0, iso_to_mjd(max(s["nights"])) + 1.0)
+    pf = prior_flags(db)
+    for cid, s in st.items():
+        s["mpc"] = prior_flag_text(pf.get(cid))
     return st
 
 
 # ----------------------------------------------------------------------------
 # Night planner
 # ----------------------------------------------------------------------------
+# ----------------------------------------------------------------------------
+# Prior observations at the MPC: known (designated) objects and the Isolated Tracklet File
+# ----------------------------------------------------------------------------
+# Known objects: the candidate's own positions are compared with every orbit in the MPC's
+#   Distant.txt (TNOs, Centaurs, SDOs; MPCORB.DAT also works).  A fast two-body pass keeps the
+#   objects near the candidate on the sky; each of those is then propagated (N-body, light time,
+#   topocentric) to every one of the candidate's observation times.  If the candidate's positions
+#   lie on the known orbit (rms within --id-tol), the candidate is that object.
+# ITF: the Isolated Tracklet File is streamed once into an index of slow-moving tracklets (TNO-like
+#   motion).  Each candidate's orbit and covariance give a predicted position and uncertainty
+#   ellipse at every tracklet time; tracklets inside the ellipse (Mahalanobis distance), moving at
+#   the predicted rate, are matches.  The best ones are checked by refitting the orbit with the
+#   tracklet added: a real match fits at the arcsecond level, a chance alignment does not.
+MPC_DISTANT_URL = os.environ.get("TNOTRACK_DISTANT_URL", "https://www.minorplanetcenter.net/iau/MPCORB/Distant.txt")
+MPC_ITF_URL = os.environ.get("TNOTRACK_ITF_URL", "https://www.minorplanetcenter.net/iau/ITF/itf.txt.gz")
+MPC_OBJECT_URL = "https://minorplanetcenter.net/db_search/show_object?object_id="
+MPC_GETOBS_URL = os.environ.get("TNOTRACK_GETOBS_URL", "https://data.minorplanetcenter.net/api/get-obs")
+PRIOR_DEFAULTS = dict(prefilter_deg=1.5, id_tol=10.0, max_rate=10.0, chi2=16.0,
+                      sigma_floor=2.0, cap_deg=3.0, verify=6, itf_sigma=0.7, keep=25,
+                      max_sigma=300.0,      # search the ITF only where the predicted 1-sigma is at most this (arcsec)
+                      sure_sigma=60.0,      # a refit counts as confirmation only if the prediction was this good (arcsec)
+                      cand_timeout=90.0, fit_timeout=20.0,   # seconds per candidate / per refit or known-object check
+                      link=True,            # check shortlisted known objects with a joint fit of their MPC observations
+                      link_max=2, link_tol=1.0, link_timeout=30.0)  # objects per candidate, rms limit (arcsec), seconds
+CREDIT_COLORS = {"taken": "#be123c", "at risk": "#d97706", "yours": "#059669", "ok": "#10b981"}
+PRIOR_COLORS = {"identified": "#dc2626", "linked": "#dc2626", "possible": "#f97316", "unchecked": "#9aa0a6", "no fit": "#9aa0a6", "verified": "#b45309", "match": "#eab308",
+                "own": "#3b82f6", "dataset": "#6b7280", "clear": "#10b981", "near": "#9aa0a6"}
+# rough colour terms to V for a slightly red object (only used to warn about a large magnitude difference)
+BAND_TO_V = {"V": 0.0, "B": -0.8, "U": -1.3, "R": 0.4, "I": 0.8, "C": 0.4, "L": 0.2, "W": 0.4, "g": -0.35, "r": 0.16,
+             "i": 0.32, "z": 0.26, "y": 0.32, "w": -0.13, "o": 0.33, "c": -0.05, "G": 0.28, "u": 2.5, "J": 1.2, "H": 1.4,
+             "K": 1.7, "Y": 0.7, "": -0.8}
+
+PRIOR_SCHEMA = """
+CREATE TABLE IF NOT EXISTS prior_known(
+  cand_id TEXT, desig TEXT, kind TEXT, sep_deg REAL, rms REAL, off_ra REAL, off_dec REAL, rms_dm REAL, dsh REAL,
+  U TEXT, nobs INTEGER, nopp INTEGER, arc TEXT, last_obs TEXT, a REAL, e REAL, i REAL, H REAL, searched_at TEXT);
+CREATE INDEX IF NOT EXISTS prior_known_c ON prior_known(cand_id);
+CREATE TABLE IF NOT EXISTS prior_itf(
+  cand_id TEXT, trksub TEXT, stn TEXT, mjd REAL, n INTEGER, span_h REAL, ra REAL, dec REAL, mag REAL, band TEXT,
+  d2 REAL, off_e REAL, off_n REAL, smaj REAL, rate REAL, rate_pa REAL, pred_rate REAL, pred_pa REAL, dv REAL, dmag REAL,
+  kind TEXT, verified INTEGER, fit_rms REAL, new_rms REAL, verify_note TEXT, lines TEXT, searched_at TEXT);
+CREATE INDEX IF NOT EXISTS prior_itf_c ON prior_itf(cand_id);
+CREATE TABLE IF NOT EXISTS prior_runs(cand_id TEXT, part TEXT, searched_at TEXT, info TEXT, PRIMARY KEY(cand_id, part));
+"""
+
+
+def mpc_dir(db):
+    d = db.path.parent / "mpc"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def download_file(src, dest, progress=None, timeout=120):
+    """Copy a local file or stream a URL to `dest` (atomically, via dest.part)."""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".part")
+    src = str(src)
+    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", src):
+        p = Path(src).expanduser()
+        if not p.exists():
+            raise ValueError(f"file not found: {p}")
+        if p.resolve() != dest.resolve():
+            import shutil
+            shutil.copyfile(p, tmp)
+            tmp.replace(dest)
+        return dest
+    req = urllib.request.Request(src, headers={"User-Agent": f"tnotrack/{__version__}"})
+    try:
+        _stream(req, tmp, progress, timeout)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    tmp.replace(dest)
+    return dest
+
+
+def _stream(req, tmp, progress, timeout):
+    got, total, last = 0, 0, 0.0
+    with urllib.request.urlopen(req, timeout=timeout) as r, open(tmp, "wb") as fh:
+        total = int(r.headers.get("Content-Length") or 0)
+        while True:
+            b = r.read(1 << 20)
+            if not b:
+                break
+            fh.write(b)
+            got += len(b)
+            abort_check()
+            if progress and time.time() - last > 0.5:
+                last = time.time()
+                progress(got, total)
+    if progress:
+        progress(got, total)
+
+
+def _open_text(path):
+    import gzip
+    return gzip.open(path, "rt", encoding="latin-1", errors="replace") if str(path).endswith(".gz") \
+        else open(path, "r", encoding="latin-1", errors="replace")
+
+
+def _file_info(path):
+    p = Path(path)
+    if not p.exists():
+        return None
+    st = p.stat()
+    return dict(path=str(p), size=st.st_size, mtime=mjd_to_iso(st.st_mtime / 86400.0 + 40587.0, 0).replace("T", " "))
+
+
+# -- known objects ------------------------------------------------------------
+def unpack_epoch(s):
+    """MPC packed date (e.g. K2555 = 2025 May 5) -> MJD."""
+    s = s.strip()
+    y = {"I": 1800, "J": 1900, "K": 2000, "L": 2100}[s[0]] + int(s[1:3])
+    code = lambda c: int(c) if c.isdigit() else ord(c) - 55
+    return datetime_to_mjd(dt.datetime(y, code(s[3]), code(s[4])))
+
+
+def parse_mpcorb(path, q_min=None):
+    """Orbits from an MPCORB-format file (Distant.txt, MPCORB.DAT[.gz]); elliptic orbits only."""
+    out = []
+    with _open_text(path) as fh:
+        for line in fh:
+            if len(line) < 103 or line[0] in "-#":
+                continue
+            try:
+                ep = unpack_epoch(line[20:25])
+                M, w, node, inc, e = (float(line[a:b]) for a, b in ((26, 35), (37, 46), (48, 57), (59, 68), (70, 79)))
+                n, a = float(line[80:91]), float(line[92:103])
+            except (ValueError, KeyError, IndexError):
+                continue
+            if not (0 <= e < 1 and a > 0) or (q_min is not None and a * (1 - e) < q_min):
+                continue
+            ext = line.rstrip("\r\n").ljust(202)
+            out.append(dict(desig=ext[166:194].strip() or line[0:7].strip(), packed=line[0:7].strip(), H=_f(line[8:13]),
+                            epoch=ep, M=M, w=w, node=node, i=inc, e=e, n=n, a=a, U=ext[105].strip(),
+                            nobs=int(_f(ext[117:122]) or 0), nopp=int(_f(ext[123:126]) or 0), arc=ext[127:136].strip(),
+                            rms=_f(ext[137:141]), last=ext[194:202].strip()))
+    return out
+
+
+class KnownOrbits:
+    """Vectorised two-body positions of many MPCORB orbits (heliocentric, ICRS axes)."""
+
+    def __init__(self, objs):
+        self.objs = objs
+        A = lambda k: np.array([o[k] for o in objs], float)
+        self.a, self.e, self.ep = A("a"), A("e"), A("epoch")
+        self.M0, self.n = np.radians(A("M")), np.radians(A("n"))
+        inc, O, w = np.radians(A("i")), np.radians(A("node")), np.radians(A("w"))
+        cO, sO, cw, sw, ci, si = np.cos(O), np.sin(O), np.cos(w), np.sin(w), np.cos(inc), np.sin(inc)
+        self.P = ecl_to_eq(np.stack([cO * cw - sO * sw * ci, sO * cw + cO * sw * ci, sw * si], -1))
+        self.Q = ecl_to_eq(np.stack([-cO * sw - sO * cw * ci, -sO * sw + cO * cw * ci, cw * si], -1))
+
+    def __len__(self):
+        return len(self.objs)
+
+    def pos(self, t):
+        """t: scalar or (N,) MJD TDB -> (N,3)."""
+        E = kepler_E(wrap_pi(self.M0 + self.n * (np.asarray(t, float) - self.ep)), self.e)
+        x = self.a * (np.cos(E) - self.e)
+        y = self.a * np.sqrt(1 - self.e ** 2) * np.sin(E)
+        return x[:, None] * self.P + y[:, None] * self.Q
+
+    def state(self, j):
+        o = self.objs[j]
+        E = float(kepler_E(math.radians(o["M"]) % (2 * math.pi), o["e"]))
+        nu = math.degrees(2 * math.atan2(math.sqrt(1 + o["e"]) * math.sin(E / 2), math.sqrt(1 - o["e"]) * math.cos(E / 2)))
+        return elements_to_state(o["a"], o["e"], o["i"], o["node"], o["w"], nu, mu=GM_SUN), o["epoch"]
+
+
+def d_sh(e1, e2):
+    """Southworth-Hawkins orbital similarity of two element dicts (q, e, i, node, argperi in deg),
+    with the perihelion term relative (dq/q) so that it is meaningful for distant orbits."""
+    r = math.radians
+    i1, i2, O1, O2 = r(e1["i"]), r(e2["i"]), r(e1["node"]), r(e2["node"])
+    s = math.sin((i2 - i1) / 2) ** 2 + math.sin(i1) * math.sin(i2) * math.sin((O2 - O1) / 2) ** 2
+    I = 2 * math.asin(math.sqrt(min(1.0, max(0.0, s))))
+    c = math.cos((i1 + i2) / 2) * math.sin((O2 - O1) / 2) / max(math.cos(I / 2), 1e-12)
+    Pi = r(e2["argperi"]) - r(e1["argperi"]) + 2 * math.asin(max(-1.0, min(1.0, c)))
+    q1, q2 = e1["q"], e2["q"]
+    dq = (q2 - q1) / ((q1 + q2) / 2)              # relative: the classic au difference is meant for q ~ 1 au
+    return math.sqrt((e2["e"] - e1["e"]) ** 2 + dq ** 2 + 4 * math.sin(I / 2) ** 2
+                     + ((e1["e"] + e2["e"]) / 2 * 2 * math.sin(Pi / 2)) ** 2)
+
+
+# MPC uncertainty parameter U -> upper bound of the in-longitude runoff per decade (arcsec)
+U_RUNOFF = {"0": 1.0, "1": 4.4, "2": 19.6, "3": 86.5, "4": 382.0, "5": 1692.0, "6": 7488.0, "7": 33121.0, "8": 146502.0,
+            "9": 648000.0, "E": 648000.0, "D": 648000.0, "F": 648000.0, "": 7488.0}
+
+
+def known_arc_gap(arc, last_obs, mjd_min, mjd_max):
+    """Years between the candidate's observations [mjd_min, mjd_max] and the known object's observed arc
+    (MPCORB 'arc' field: 'YYYY-YYYY' or 'NNN days' ending at last_obs YYYYMMDD); 0 when they overlap, None if unknown."""
+    try:
+        y0, y1 = 2000 + (mjd_min - 51544.5) / 365.25, 2000 + (mjd_max - 51544.5) / 365.25
+        a = (arc or "").strip()
+        m = re.fullmatch(r"(\d{4})-(\d{4})", a)
+        if m:
+            k0, k1 = float(m.group(1)), float(m.group(2)) + 1.0
+        else:
+            m = re.fullmatch(r"(\d+)\s*days?", a)
+            lo = (last_obs or "").strip()
+            if not m or len(lo) != 8:
+                return None
+            end = iso_to_mjd(f"{lo[:4]}-{lo[4:6]}-{lo[6:8]}")
+            k1 = 2000 + (end - 51544.5) / 365.25
+            k0 = k1 - float(m.group(1)) / 365.25
+        return max(0.0, k0 - y1, y0 - k1)
+    except (ValueError, TypeError):
+        return None
+
+
+def known_kind(rms, off, rms_dm, U, id_tol=PRIOR_DEFAULTS["id_tol"], gap_yr=None):
+    """Classify a comparison between the candidate's positions and a known orbit.
+    identified: near-perfect fit (rms <= id_tol, and <= 3" or twice the orbit's U-runoff when that is smaller);
+    possible: the positions follow the known orbit's motion (shape rms - after removing an offset and a linear drift -
+              at most 20" or 1% of the offset) and the offset is no larger
+              than the known orbit can be wrong at the candidate's epochs: twice the U-runoff (per decade), scaled
+              by the time between the candidate's observations and the object's observed arc (at least 0.3 yr);
+              inside the observed arc a known orbit is far better than its runoff;
+    near: anything else (a different object)."""
+    ru = U_RUNOFF.get((U or "").strip().upper(), U_RUNOFF[""])
+    if rms <= min(id_tol, max(3.0, 2 * ru)):
+        return "identified"
+    allowed = 2 * ru * (min(1.0, max(gap_yr, 0.3) / 10.0) if gap_yr is not None else 1.0)
+    if off <= max(min(allowed, 2 * 3600.0), id_tol) and rms_dm <= max(2 * id_tol, 0.01 * off):
+        return "possible"
+    return "near"
+
+
+def mpc_get_obs(db, desig, max_age_days=7.0, timeout=60):
+    """A designated object's published observations (MPC 80-column text) from the MPC's get-obs API, cached a week."""
+    d = mpc_dir(db) / "obs"
+    d.mkdir(exist_ok=True)
+    f = d / (re.sub(r"[^A-Za-z0-9]+", "_", desig).strip("_") + ".txt")
+    if f.exists() and time.time() - f.stat().st_mtime < max_age_days * 86400:
+        return f.read_text(encoding="latin-1")
+    req = urllib.request.Request(MPC_GETOBS_URL, method="GET",
+                                 data=json.dumps({"desigs": [desig], "output_format": ["OBS80"]}).encode("utf-8"),
+                                 headers={"Content-Type": "application/json", "Accept": "application/json",
+                                          "User-Agent": f"tnotrack/{__version__}"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        js = json.loads(r.read().decode("utf-8"))
+    item = js[0] if isinstance(js, list) and js else js
+    txt = (item or {}).get("OBS80") if isinstance(item, dict) else None
+    if not txt:
+        raise ValueError(f"no observations returned for {desig}")
+    f.write_text(txt, encoding="latin-1")
+    time.sleep(0.25)                                  # stay well within the MPC's request rate limit
+    return txt
+
+
+def link_fit(db, cand_rows, mpc_text, x0, ep, o_, cand_orb=None):
+    """Fit one orbit to the candidate's positions plus a known object's published observations.
+    Returns (ok, cand_rms, mpc_rms, n_mpc, note)."""
+    krows = []
+    for k, o in enumerate(parse_mpc80(mpc_text)):
+        raw = o.get("raw") or ""
+        s = 5.0 if raw[14:15] == "S" else (1.0 if o["mjd_utc"] > 51544 else 2.0)   # space-based / modern / older
+        krows.append(dict(oid=-1 - k, mjd_utc=o["mjd_utc"], ra=o["ra"], dec=o["dec"], rms_ra=s, rms_dec=s,
+                          stn=o["stn"], excluded=0, source="mpc"))
+    if len(krows) < 2:
+        return False, None, None, len(krows), "fewer than 2 MPC observations"
+    os_ = ObsSet([dict(r) for r in cand_rows] + krows, db.site)
+    with time_budget(o_["link_timeout"]):
+        res = fit_orbit(os_, x0, ep, reject=True, max_iter=40)
+    c = os_.oid >= 0
+    rc = float(np.sqrt(np.mean(np.r_[res.dra[c & res.mask], res.ddec[c & res.mask]] ** 2))) if (c & res.mask).any() else float("inf")
+    rk = float(np.sqrt(np.mean(np.r_[res.dra[~c & res.mask], res.ddec[~c & res.mask]] ** 2))) if (~c & res.mask).any() else float("inf")
+    kc, kk = float(res.mask[c].mean()), float(res.mask[~c].mean())
+    fits = kc >= 0.8 and kk >= 0.7 and rc <= o_["link_tol"] and rk <= max(2.0, 2 * o_["link_tol"])
+    why = []
+    nights = len({int(math.floor(m + 0.3)) for m in os_.mjd[res.mask]})
+    if nights < 4:
+        why.append(f"only {nights} nights in all")
+    el = state_to_elements(res.x)
+    if not (el["e"] < 1 and el.get("q", 0) > 5):
+        why.append(f"implausible orbit (q {el.get('q', 0):.1f} au, e {el['e']:.2f})")
+    if cand_orb is not None and cand_orb.get("cov") is not None and np.all(np.isfinite(cand_orb["cov"])):
+        try:                                       # the joint orbit must agree with the candidate's own orbit
+            xj = Propagation(res.x, ep, min(ep, cand_orb["epoch"]) - 1, max(ep, cand_orb["epoch"]) + 1)(np.array([cand_orb["epoch"]]))[0, 0]
+            dx = xj - cand_orb["x"]
+            d2 = float(dx @ np.linalg.pinv(cand_orb["cov"]) @ dx)
+            if d2 > 25.0:
+                why.append(f"disagrees with the candidate's own orbit ({math.sqrt(d2):.0f} sigma)")
+        except (RuntimeError, np.linalg.LinAlgError):
+            pass
+    ok = fits and not why
+    nk = f"{int(res.mask[~c].sum())}/{int((~c).sum())} kept"
+    mpc = f"MPC {rk:.2f}\" rms ({nk})" if np.isfinite(rk) else f"MPC observations all rejected (0/{int((~c).sum())})"
+    note = (f"one orbit fits both: candidate {rc:.2f}\" rms ({int(res.mask[c].sum())}/{int(c.sum())} kept), {mpc}" if ok else
+            (f"no common orbit: candidate {rc:.1f}\" rms ({int(res.mask[c].sum())}/{int(c.sum())} kept), {mpc}" if not fits else
+             f"fits ({rc:.2f}\" / {rk:.2f}\") but " + "; ".join(why) + ": not confirmed"))
+    return ok, rc, rk, len(krows), note
+
+
+def _known_one(db, K, cid, o_, stamp, now):
+    """Known-object comparison for one candidate; stores the result. Returns (state, message or None)."""
+    rows = [r for r in db.observations(cid) if not r.get("excluded")]
+    if not rows:
+        return "no positions", None
+    os_ = ObsSet(rows, db.site)
+    n = len(os_)
+    reps = sorted({0, n // 2, n - 1})
+    seps = []
+    for i in reps:
+        r = K.pos(os_.t[i])
+        r = K.pos(os_.t[i] - np.linalg.norm(r - os_.obs[i], axis=1) / C_AU_D)
+        u = r - os_.obs[i]
+        u /= np.linalg.norm(u, axis=1)[:, None]
+        seps.append(np.degrees(np.arccos(np.clip(u @ radec_to_vec(os_.ra[i], os_.dec[i]), -1, 1))))
+    sep = np.max(seps, axis=0)
+    orb = db.orbit(cid)
+    cel = None
+    if orb is not None:
+        cel = state_to_elements(orb["x"])
+    order = np.argsort(sep)[:6]
+    short = [int(j) for j in order if sep[j] < o_["prefilter_deg"]]
+    if cel and cel.get("q"):
+        ks = K.objs
+        close = np.where(sep < 10.0)[0]
+        for j in close:
+            ob = ks[j]
+            ej = dict(q=ob["a"] * (1 - ob["e"]), e=ob["e"], i=ob["i"], node=ob["node"], argperi=ob["w"])
+            if int(j) not in short and d_sh(cel, ej) < 0.05:
+                short.append(int(j))
+    found = []
+    for j in short[:8]:
+        ob = K.objs[j]
+        try:
+            x0, ep = K.state(j)
+            with time_budget(o_["fit_timeout"]):
+                dra, ddec, _ = _residuals_and_jac(os_, x0, ep, with_jac=False)
+        except SearchAbort as ex:
+            if str(ex) == "cancelled":
+                raise
+            continue
+        except (RuntimeError, ValueError):
+            continue
+        m = os_.use
+        dra, ddec = dra[m], ddec[m]
+        rms = float(np.sqrt(np.mean(np.r_[dra, ddec] ** 2)))
+        ora, odec = float(np.median(dra)), float(np.median(ddec))
+        tt = os_.mjd[m] - os_.mjd[m].mean()
+        if len(tt) >= 4 and np.ptp(tt) >= 30:        # remove a constant offset and a linear drift (a poor orbit's along-track error)
+            A = np.c_[np.ones_like(tt), tt]
+            rr = np.r_[dra - A @ np.linalg.lstsq(A, dra, rcond=None)[0], ddec - A @ np.linalg.lstsq(A, ddec, rcond=None)[0]]
+        else:
+            rr = np.r_[dra - ora, ddec - odec]
+        rms_dm = float(np.sqrt(np.mean(rr ** 2)))
+        dsh = None
+        if cel and cel.get("q"):
+            dsh = d_sh(cel, dict(q=ob["a"] * (1 - ob["e"]), e=ob["e"], i=ob["i"], node=ob["node"], argperi=ob["w"]))
+        gap = known_arc_gap(ob["arc"], ob["last"], float(os_.mjd[m].min()), float(os_.mjd[m].max()))
+        kind = known_kind(rms, math.hypot(ora, odec), rms_dm, ob["U"], o_["id_tol"], gap)
+        found.append(dict(desig=ob["desig"], kind=kind, sep_deg=float(sep[j]), rms=rms, off_ra=ora, off_dec=odec, rms_dm=rms_dm, gap_yr=gap,
+                          dsh=dsh, U=ob["U"], nobs=ob["nobs"], nopp=ob["nopp"], arc=ob["arc"], last_obs=ob["last"],
+                          a=ob["a"], e=ob["e"], i=ob["i"], H=ob["H"], _x=(x0, ep)))
+    found.sort(key=lambda d: d["rms"])
+    found = found[:3]
+    # a 'possible' (poor known orbit) is only a shortlist: confirm it with one orbit through both sets of observations
+    for q, d in enumerate([d for d in found if d["kind"] == "possible"]):
+        d.update(link_rms=None, link_note=None, n_mpc_obs=None)
+        if q >= o_["link_max"] or not o_.get("link", True):
+            d.update(kind="unchecked", link_note="not checked with the MPC observations")
+            continue
+        try:
+            txt = mpc_get_obs(db, d["desig"])
+        except Exception as ex:                       # network trouble etc.: leave it unconfirmed, not flagged
+            d.update(kind="unchecked", link_note=f"could not get the MPC observations ({type(ex).__name__}: {ex})")
+            continue
+        try:
+            ok, rc, rk, nk, note = link_fit(db, rows, txt, *d.pop("_x"), o_, cand_orb=orb)
+        except SearchAbort as ex:
+            if str(ex) == "cancelled" or (getattr(_TL, "deadline", None) and time.time() > _TL.deadline):
+                raise
+            ok, rc, nk, note = False, None, None, f"joint fit stopped after {o_['link_timeout']:g} s"
+        except (RuntimeError, ValueError, np.linalg.LinAlgError) as ex:
+            ok, rc, nk, note = False, None, None, f"joint fit failed: {ex}"
+        d.update(kind="linked" if ok else "no fit", link_rms=rc, link_note=note, n_mpc_obs=nk)
+    for d in found:
+        d.pop("_x", None)
+    found.sort(key=lambda d: ({"identified": 0, "linked": 0}.get(d["kind"], 1), d["rms"]))
+    with db.lock:
+        db.x("DELETE FROM prior_known WHERE cand_id=?", (cid,))
+        for d in found:
+            db.x("INSERT INTO prior_known(cand_id,desig,kind,sep_deg,rms,off_ra,off_dec,rms_dm,dsh,U,nobs,nopp,arc,last_obs,a,e,i,H,searched_at,gap_yr,"
+                 "link_rms,link_note,n_mpc_obs) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                 (cid, d["desig"], d["kind"], d["sep_deg"], d["rms"], d["off_ra"], d["off_dec"], d["rms_dm"], d["dsh"], d["U"],
+                  d["nobs"], d["nopp"], d["arc"], d["last_obs"], d["a"], d["e"], d["i"], d["H"], now, d["gap_yr"],
+                  d.get("link_rms"), d.get("link_note"), d.get("n_mpc_obs")))
+        jn = int(np.argmin(sep))
+        info = dict(n_orbits=len(K), nearest=K.objs[jn]["desig"], nearest_deg=float(sep[jn]), n_obs=int(os_.use.sum()), file=stamp)
+        db.x("INSERT OR REPLACE INTO prior_runs(cand_id,part,searched_at,info) VALUES (?,?,?,?)", (cid, "known", now, json.dumps(info)))
+        db.commit()
+    best = found[0] if found else None
+    state = best["kind"] if best and best["kind"] in ("identified", "linked") else \
+        "no common orbit" if any(d["kind"] == "no fit" for d in found) else \
+        "unchecked" if any(d["kind"] == "unchecked" for d in found) else "clear"
+    if state in ("identified", "linked"):
+        return state, (f"{cid}: {state} = {best['desig']} (" + (f"rms {best['rms']:.1f}\" over {int(os_.use.sum())} positions)"
+                       if state == "identified" else f"{best['link_note']}, {best['n_mpc_obs']} MPC observations)"))
+    if state == "unchecked":
+        u = next(d for d in found if d["kind"] == "unchecked")
+        return state, f"{cid}: {u['desig']} not confirmed: {u['link_note']}"
+    return state, None
+
+
+def known_object_search(db, objs, cids=None, opts=None, progress=None, stamp=None, resume=False):
+    """Compare each candidate's positions with the known orbits (in this process); store the closest objects."""
+    o_ = dict(PRIOR_DEFAULTS, **(opts or {}))
+    K = KnownOrbits(objs)
+    if not len(K):
+        raise ValueError("no usable orbit in the known-object file")
+    cids = _todo(db, "known", cids or db.candidate_ids(), resume, stamp=stamp)
+    res = []
+    for k, cid in enumerate(cids[0]):
+        if progress:
+            progress(f"known objects: {cid}", k, len(cids[0]))
+        res.append((cid,) + _known_one(db, K, cid, o_, stamp, utc_iso_now()))
+    return _known_summary(res, len(K), cids[1])
+
+
+def _todo(db, part, cids, resume, stamp=None, itf_built=None, max_sigma=None):
+    """(candidates to search, number skipped because already searched with the same files/settings)."""
+    if not resume:
+        return list(cids), 0
+    done = set()
+    for cid, inf in db.q("SELECT cand_id, info FROM prior_runs WHERE part=?", (part,)):
+        inf = json.loads(inf or "{}")
+        if inf.get("timeout"):
+            continue
+        if (part == "known" and inf.get("file") == stamp) or \
+                (part == "itf" and inf.get("itf_built") == itf_built and inf.get("max_sigma") == max_sigma):
+            done.add(cid)
+    todo = [c for c in cids if c not in done]
+    return todo, len(cids) - len(todo)
+
+
+def _known_summary(res, n_orbits, n_already):
+    counts, msgs = {}, []
+    for cid, state, msg in res:
+        counts[state] = counts.get(state, 0) + 1
+        if msg:
+            msgs.append(msg)
+    if n_already:
+        counts["already searched"] = n_already
+    return [f"Known objects ({n_orbits} orbits): " + ", ".join(f"{v} {k}" for k, v in sorted(counts.items()))] + msgs
+
+
+# -- Isolated Tracklet File -----------------------------------------------------
+_ITF_KEYCOLS = list(range(0, 12)) + [77, 78, 79]
+ITF_YEARS = (1950, dt.date.today().year + 1)      # ITF lines dated outside these years are ignored
+
+
+def _digits(A, cols):
+    v = np.zeros(len(A), np.int64)
+    for c in cols:
+        d = A[:, c].astype(np.int64) - 48
+        v = v * 10 + np.where((d >= 0) & (d <= 9), d, 0)
+    return v
+
+
+def _all_digits(A, cols):
+    B = A[:, cols]
+    return ((B >= 48) & (B <= 57)).all(1)
+
+
+def itf_parse_lines(lines):
+    """Vectorised parse of MPC 80-column lines -> dict of arrays (positions only; second lines skipped)."""
+    n = len(lines)
+    if n == 0:
+        return dict(key=np.zeros(0, "S15"), t=np.zeros(0), ra=np.zeros(0), dec=np.zeros(0), idx=np.zeros(0, int))
+    A = np.frombuffer("".join(l.rstrip("\r\n")[:80].ljust(80) for l in lines).encode("latin-1", "replace"),
+                      np.uint8).reshape(n, 80)
+    skip = np.isin(A[:, 14], np.frombuffer(b"svrR", np.uint8))
+    eq = lambda c, ch: A[:, c] == ord(ch)
+    ok = ~skip & eq(19, " ") & eq(22, " ") & eq(25, ".") & eq(34, " ") & eq(37, " ") & np.isin(A[:, 44], (43, 45)) \
+        & eq(47, " ") & eq(50, " ") & _all_digits(A, [15, 16, 17, 18, 20, 21, 23, 24, 32, 33, 35, 36, 38, 39, 45, 46, 48, 49, 51, 52])
+    Y, Mo, D = _digits(A, [15, 16, 17, 18]), _digits(A, [20, 21]), _digits(A, [23, 24])
+    ok &= (Y >= ITF_YEARS[0]) & (Y <= ITF_YEARS[1]) & (Mo >= 1) & (Mo <= 12) & (D >= 1) & (D <= 31)
+    skip |= (A[:, 15:19] != 32).any(1) & ~((Y >= ITF_YEARS[0]) & (Y <= ITF_YEARS[1]))   # implausible years: dropped
+    a = np.where(Mo <= 2, -1, 0)
+    jdn = (1461 * (Y + 4800 + a)) // 4 + (367 * (Mo - 2 - 12 * a)) // 12 - (3 * ((Y + 4900 + a) // 100)) // 4 + D - 32075
+    t = jdn - 2400001 + _digits(A, range(26, 32)) / 1e6
+    ra = 15.0 * (_digits(A, [32, 33]) + _digits(A, [35, 36]) / 60.0
+                 + (_digits(A, [38, 39]) + np.where(eq(40, "."), _digits(A, [41, 42, 43]) / 1000.0, 0)) / 3600.0)
+    dec = np.where(eq(44, "-"), -1.0, 1.0) * (_digits(A, [45, 46]) + _digits(A, [48, 49]) / 60.0
+                                               + (_digits(A, [51, 52]) + np.where(eq(53, "."), _digits(A, [54, 55]) / 100.0, 0)) / 3600.0)
+    key = np.ascontiguousarray(A[:, _ITF_KEYCOLS]).view("S15").ravel()
+    idx = np.arange(n)
+    bad = np.where(~ok & ~skip & (A[:, 15:32] != 32).any(1))[0]
+    out = dict(key=key[ok], t=t[ok], ra=ra[ok], dec=dec[ok], idx=idx[ok])
+    if len(bad):                      # unusual formats (e.g. RA in decimal minutes): the slow parser
+        extra = []
+        for b in bad:
+            o = parse_mpc80(lines[b])
+            if o:
+                extra.append((key[b], o[0]["mjd_utc"], o[0]["ra"], o[0]["dec"], b))
+        if extra:
+            out = dict(key=np.r_[out["key"], np.array([e[0] for e in extra], "S15")], t=np.r_[out["t"], [e[1] for e in extra]],
+                       ra=np.r_[out["ra"], [e[2] for e in extra]], dec=np.r_[out["dec"], [e[3] for e in extra]],
+                       idx=np.r_[out["idx"], [e[4] for e in extra]].astype(int))
+    return out
+
+
+def _itf_group(lines, P, max_rate, gap_days=0.5):
+    """Group parsed lines into tracklets (same designation/trkSub + station, same night); keep slow movers."""
+    if not len(P["t"]):
+        return None, 0
+    o = np.lexsort((P["t"], P["key"]))
+    key, t, ra, dec, idx = (P[k][o] for k in ("key", "t", "ra", "dec", "idx"))
+    new = np.ones(len(t), bool)
+    new[1:] = (key[1:] != key[:-1]) | (np.diff(t) > gap_days)
+    g0 = np.where(new)[0]
+    gid = np.cumsum(new) - 1
+    cnt = np.diff(np.r_[g0, len(t)])
+    ra0, dec0, t0 = ra[g0][gid], dec[g0][gid], t[g0][gid]
+    cd = np.cos(np.radians(dec0))
+    x = ((ra - ra0 + 180) % 360 - 180) * cd * 3600
+    y = (dec - dec0) * 3600
+    th = (t - t0) * 24
+    S = lambda v: np.add.reduceat(v, g0)
+    n = cnt.astype(float)
+    St, Stt, Sx, Sy, Stx, Sty, Sxx, Syy = S(th), S(th * th), S(x), S(y), S(th * x), S(th * y), S(x * x), S(y * y)
+    Dn = n * Stt - St ** 2
+    span = (t[np.r_[g0[1:], len(t)] - 1] - t[g0]) * 24
+    known = (cnt >= 2) & (span >= 5 / 60) & (Dn > 1e-12)
+    Dn_ = np.where(known, Dn, 1.0)
+    vx = np.where(known, (n * Stx - St * Sx) / Dn_, np.nan)
+    vy = np.where(known, (n * Sty - St * Sy) / Dn_, np.nan)
+    tb, xb, yb = St / n, Sx / n, Sy / n
+    var_t = Stt - n * tb ** 2
+    sse = (Sxx - n * xb ** 2) + (Syy - n * yb ** 2) - np.where(known, (vx ** 2 + vy ** 2) * var_t, 0)
+    frms = np.sqrt(np.maximum(sse, 0) / (2 * n))
+    rate = np.hypot(vx, vy)
+    keep = ~known | (rate <= max_rate)
+    kg = np.where(keep)[0]
+    g_ra0, g_dec0 = ra[g0], dec[g0]
+    res = dict(t=(t[g0] + tb / 24)[kg], ra=((g_ra0 + xb / 3600 / np.cos(np.radians(g_dec0))) % 360)[kg],
+               dec=(g_dec0 + yb / 3600)[kg], vra=vx[kg].astype(np.float32), vdec=vy[kg].astype(np.float32),
+               n=cnt[kg].astype(np.int32), span_h=span[kg].astype(np.float32), frms=frms[kg].astype(np.float32),
+               stn=np.array([k[12:15] for k in key[g0][kg]], "S3"), trk=np.array([k[:12].strip() for k in key[g0][kg]], "S12"))
+    mags, bands, types, glines = [], [], [], []
+    for g in kg:
+        ls = [lines[i].rstrip("\r\n")[:80] for i in idx[g0[g]:g0[g] + cnt[g]]]
+        mm = [_f(l[65:70]) for l in ls if len(l) > 69]
+        mm = [m for m in mm if m is not None]
+        bb = [l[70] for l in ls if len(l) > 70 and l[70].strip()]
+        mags.append(float(np.mean(mm)) if mm else np.nan)
+        bands.append(max(set(bb), key=bb.count) if bb else "")
+        types.append(ls[0][14] if len(ls[0]) > 14 else " ")
+        glines.append(ls)
+    res.update(mag=np.array(mags, np.float32), band=np.array(bands, "S1"), otype=np.array(types, "S1"))
+    return (res, glines), len(g0)
+
+
+def build_itf_index(src, dest, max_rate=10.0, progress=None, chunk=200000):
+    """Stream an ITF file (itf.txt or itf.txt.gz) once and save the slow-moving tracklets to `dest` (.npz)."""
+    parts, all_lines, n_lines, n_trk = [], [], 0, 0
+    tmin, tmax = np.inf, -np.inf
+
+    def flush(lines):
+        nonlocal n_trk, tmin, tmax
+        P = itf_parse_lines(lines)
+        if len(P["t"]):
+            tmin, tmax = min(tmin, float(P["t"].min())), max(tmax, float(P["t"].max()))
+        out, ng = _itf_group(lines, P, max_rate)
+        n_trk += ng
+        if out:
+            res, gl = out
+            res["l0"] = np.cumsum([0] + [len(x) for x in gl[:-1]]).astype(np.int64) + len(all_lines)
+            for x in gl:
+                all_lines.extend(x)
+            parts.append(res)
+
+    buf, carry = [], []
+    with _open_text(src) as fh:
+        for line in fh:
+            if len(line) < 57 or line[0] == "#":
+                continue
+            buf.append(line)
+            if len(buf) >= chunk:
+                n_lines += len(buf)
+                lines = carry + buf
+                # the last designation of the chunk may continue in the next one: carry it over
+                lastk = lines[-1][:12] + lines[-1].rstrip("\r\n")[77:80]
+                cut = len(lines)
+                while cut > 0 and lines[cut - 1][:12] + lines[cut - 1].rstrip("\r\n")[77:80] == lastk:
+                    cut -= 1
+                if cut == 0:
+                    cut = len(lines)
+                flush(lines[:cut])
+                carry, buf = lines[cut:], []
+                if progress:
+                    progress(f"indexing the ITF: {n_lines:,} lines, {n_trk:,} tracklets", None, None)
+        n_lines += len(buf)
+        flush(carry + buf)
+    if not parts:
+        raise ValueError(f"no tracklet found in {src}: is it an MPC 80-column file?")
+    cat = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
+    meta = dict(source=str(src), source_info=_file_info(src), built_at=utc_iso_now(), n_lines=n_lines, n_tracklets=n_trk,
+                n_kept=int(len(cat["t"])), max_rate=max_rate, tmin=float(tmin), tmax=float(tmax),
+                n_single=int(np.sum(~np.isfinite(cat["vra"]))))
+    tmp = Path(str(dest) + ".tmp.npz")
+    np.savez_compressed(tmp, meta=np.array(json.dumps(meta)), lines=np.array(all_lines, "S80"), **cat)
+    tmp.replace(dest)
+    return meta
+
+
+class ITFIndex:
+    def __init__(self, path):
+        z = np.load(path, allow_pickle=False)
+        self.meta = json.loads(str(z["meta"]))
+        for k in ("t", "ra", "dec", "vra", "vdec", "n", "span_h", "frms", "stn", "trk", "mag", "band", "otype", "l0", "lines"):
+            setattr(self, k, z[k])
+        lo, hi = datetime_to_mjd(dt.datetime(ITF_YEARS[0], 1, 1)), datetime_to_mjd(dt.datetime(ITF_YEARS[1] + 1, 1, 1))
+        good = (self.t >= lo) & (self.t < hi) & np.isfinite(self.ra) & np.isfinite(self.dec)
+        self.n_bad_dates = int((~good).sum())
+        if not good.all():
+            for k in ("t", "ra", "dec", "vra", "vdec", "n", "span_h", "frms", "stn", "trk", "mag", "band", "otype", "l0"):
+                setattr(self, k, getattr(self, k)[good])
+        self.u = radec_to_vec(np.radians(self.ra), np.radians(self.dec))
+        self.stn_s = np.array([s.decode() for s in self.stn])
+
+    def __len__(self):
+        return len(self.t)
+
+    def tracklet_lines(self, j):
+        return [l.decode("latin-1").rstrip() for l in self.lines[self.l0[j]:self.l0[j] + self.n[j]]]
+
+
+def candidate_track(orb, mjd_grid):
+    """Geocentric astrometric track of a fitted orbit on a UTC grid, with position partials and V,
+    as cubic splines: (unit vector, J[2x6] in arcsec per state unit, V)."""
+    m = np.asarray(mjd_grid, float)
+    t = utc_to_tdb(m)
+    E = earth_helio(t)
+    x = orb["x"]
+    states = np.vstack([x, x + np.diag(fd_steps(x))])
+    prop = Propagation(states, orb["epoch"], t.min() - 1, t.max() + 1, rtol=1e-10)
+    ra, dec, d, st, rho = observe(prop, t, E)
+    u0 = radec_to_vec(ra[0], dec[0])
+    east = np.stack([-np.sin(ra[0]), np.cos(ra[0]), np.zeros_like(ra[0])], -1)
+    north = np.stack([-np.sin(dec[0]) * np.cos(ra[0]), -np.sin(dec[0]) * np.sin(ra[0]), np.cos(dec[0])], -1)
+    steps = fd_steps(x)
+    du = radec_to_vec(ra[1:], dec[1:]) - u0[None]                      # (6,n,3)
+    J = np.stack([np.einsum("knj,nj->nk", du, east), np.einsum("knj,nj->nk", du, north)], 1) / ARCSEC / steps[None, None, :]
+    r = np.linalg.norm(st[0, :, :3], axis=-1)
+    R = np.linalg.norm(E, axis=-1)
+    phase = np.arccos(np.clip((r ** 2 + d[0] ** 2 - R ** 2) / (2 * r * d[0]), -1, 1))
+    H = orb.get("H")
+    V = hg_mag(H, r, d[0], phase) if H is not None and np.isfinite(H) else np.full(len(m), np.nan)
+    return CubicSpline(m, u0), CubicSpline(m, J.reshape(len(m), 12)), CubicSpline(m, V)
+
+
+def _smaj2(S):
+    """Largest-eigenvalue square root of symmetric 2x2 matrices (..., 2, 2), without LAPACK; NaN stays NaN."""
+    a, b, c = S[..., 0, 0], S[..., 0, 1], S[..., 1, 1]
+    with np.errstate(invalid="ignore"):
+        return np.sqrt(np.maximum((a + c) / 2 + np.sqrt(((a - c) / 2) ** 2 + b ** 2), 0))
+
+
+def _tangent_basis(u):
+    ra = np.arctan2(u[:, 1], u[:, 0])
+    dec = np.arcsin(np.clip(u[:, 2], -1, 1))
+    east = np.stack([-np.sin(ra), np.cos(ra), np.zeros_like(ra)], -1)
+    north = np.stack([-np.sin(dec) * np.cos(ra), -np.sin(dec) * np.sin(ra), np.cos(dec)], -1)
+    return east, north
+
+
+def own_stations(db):
+    """Station codes of 'your' network: configured stations, stations in the log, stations of imported astrometry."""
+    s = {r[0].upper() for r in db.q("SELECT code FROM stations")}
+    s |= {(r[0] or "").upper() for r in db.q("SELECT DISTINCT station FROM log WHERE station IS NOT NULL")}
+    s |= {(r[0] or "").upper() for r in db.q("SELECT DISTINCT stn FROM observations WHERE source!='dataset'")}
+    extra = db.get_meta("own_stations") or ""
+    s |= {x.strip().upper() for x in extra.split(",") if x.strip()}
+    return {x for x in s if x}
+
+
+def verify_tracklet(db, cid, orb, lines, sigma=0.7):
+    """Refit the candidate's orbit with an ITF tracklet added. Returns (ok, fit_rms, new_rms, note)."""
+    extra = []
+    for k, o in enumerate(parse_mpc80("\n".join(lines))):
+        s = 5.0 if (o.get("raw") or " " * 15)[14] == "S" else sigma      # space-based: geocentric approximation
+        extra.append(dict(oid=-1 - k, mjd_utc=o["mjd_utc"], ra=o["ra"], dec=o["dec"], rms_ra=s, rms_dec=s,
+                          stn=o["stn"], excluded=0, source="itf"))
+    if not extra:
+        return False, None, None, "tracklet lines not readable"
+    rows = [r for r in db.observations(cid)]
+    os_ = ObsSet(rows + extra, db.site)
+    try:
+        res = fit_orbit(os_, orb["x"], orb["epoch"], reject=True, max_iter=40)
+    except RuntimeError as e:
+        return False, None, None, f"fit failed: {e}"
+    sel = os_.oid < 0
+    r = np.hypot(res.dra[sel], res.ddec[sel])
+    new_rms = float(np.sqrt(np.mean(r ** 2)))
+    kept = float(res.mask[sel].mean())
+    base = orb.get("rms") or res.rms
+    tol = max(3.0, 4 * sigma) if not any(e["rms_ra"] > sigma for e in extra) else 20.0
+    ok = kept >= 0.66 and new_rms <= tol and res.rms <= max(1.5 * base, base + 0.15)
+    note = (f"fits: tracklet residuals {new_rms:.2f}\" rms, orbit rms {base:.2f}\" -> {res.rms:.2f}\"" if ok else
+            f"does not fit: tracklet residuals {new_rms:.1f}\" rms ({int(round(kept * sel.sum()))}/{int(sel.sum())} kept), "
+            f"orbit rms {base:.2f}\" -> {res.rms:.2f}\"")
+    return ok, float(res.rms), new_rms, note
+
+
+def searchable_window(orb, tmin, tmax, max_sigma, cap_deg, step=30.0):
+    """Quick two-body estimate of the time span (UTC MJD) in which the predicted 1-sigma stays below max_sigma.
+    Returns (t0, t1), or None when the uncertainty is too large everywhere in [tmin, tmax]."""
+    x, C, ep = orb["x"], orb["cov"], orb["epoch"]
+    el = state_to_elements(x)
+    if not (el["e"] < 0.98 and math.isfinite(el["a"]) and el["a"] > 0):
+        return (tmin, tmax)                                   # unusual orbit: no shortcut, search everything
+    steps = fd_steps(x)
+    objs = []
+    for st in [x] + [x + np.eye(6)[i] * steps[i] for i in range(6)]:
+        e = state_to_elements(st)
+        if not (e["e"] < 1 and math.isfinite(e["a"]) and e["a"] > 0):
+            return (tmin, tmax)
+        objs.append(dict(a=e["a"], e=e["e"], i=e["i"], node=e["node"], w=e["argperi"], M=e["M"], epoch=ep,
+                         n=math.degrees(math.sqrt(GM_CENTRAL / e["a"] ** 3))))
+    K = KnownOrbits(objs)
+    m = np.arange(tmin, tmax + step, step)
+    t = utc_to_tdb(m)
+    E = earth_helio(t)
+    smaj = np.empty(len(m))
+    for q in range(len(m)):
+        abort_check()
+        u = K.pos(t[q]) - E[q]
+        u /= np.linalg.norm(u, axis=1)[:, None]
+        e_, n_ = _tangent_basis(u[:1])
+        du = u[1:] - u[0]
+        J = np.stack([du @ e_[0], du @ n_[0]]) / ARCSEC / steps[None, :]
+        smaj[q] = _smaj2(J @ C @ J.T)
+    ok = np.isfinite(smaj) & (smaj <= 1.5 * max_sigma) & (4 * smaj < 1.5 * cap_deg * 3600)      # generous: the N-body check is exact
+    if not ok.any():
+        return None
+    return float(max(tmin, m[ok][0] - step)), float(min(tmax, m[ok][-1] + step))
+
+
+def _itf_one(db, I, cid, orb, grid, o_, mine, progress, verify, k, n_c):
+    """ITF search for one candidate: (found, info).  Raises SearchAbort when cancelled or out of time."""
+    C = orb["cov"]
+    cap = math.cos(math.radians(o_["cap_deg"]))
+    floor2 = o_["sigma_floor"] ** 2
+    base = dict(n_index=len(I), searchable=None, searchable_frac=0.0, max_sigma=o_["max_sigma"],
+                itf_built=I.meta.get("built_at"), n_near=0, n_rate_rejected=0)
+    win = searchable_window(orb, float(grid[0]), float(grid[-1]), o_["max_sigma"], o_["cap_deg"])
+    if win is None:
+        return [], dict(base, too_uncertain=True)
+    full = len(grid)
+    grid = np.arange(win[0], win[1] + 5.0, 5.0)
+    if len(grid) < 4:
+        grid = np.linspace(win[0] - 10, win[1] + 10, 4)
+    su, sJ, sV = candidate_track(orb, grid)
+    # where is the prediction good enough to search? (1-sigma <= max_sigma and the 4-sigma ellipse inside the cap)
+    Jg = sJ(grid).reshape(-1, 2, 6)
+    Sg = np.einsum("nai,ij,nbj->nab", Jg, C, Jg)
+    smaj_g = _smaj2(Sg)
+    okg = np.isfinite(smaj_g) & (smaj_g <= o_["max_sigma"]) & (4 * smaj_g < o_["cap_deg"] * 3600)
+    sp = grid[okg]
+    info = dict(base, searchable=[mjd_to_iso(sp[0], 0)[:10], mjd_to_iso(sp[-1], 0)[:10]] if len(sp) else None,
+                searchable_frac=round(float(okg.sum()) / full, 3))
+    if not okg.any():
+        info["too_uncertain"] = True
+        return [], info
+    okt = np.interp(I.t, grid, okg.astype(float), left=0.0, right=0.0) > 0.999   # tracklet times where we can search
+    cand_idx = np.where(okt)[0]
+    up = su(I.t[cand_idx])
+    up /= np.linalg.norm(up, axis=1)[:, None]
+    sel = np.einsum("ij,ij->i", up, I.u[cand_idx]) > cap
+    near, up = cand_idx[sel], up[sel]
+    info["n_near"] = int(len(near))
+    ds_t = {}
+    for r in db.observations(cid):
+        ds_t.setdefault(r["stn"].upper(), []).append(r["mjd_utc"])
+    found = []
+    if len(near):
+        e_, n_ = _tangent_basis(up)
+        diff = I.u[near] - up
+        dx, dy = np.einsum("ij,ij->i", diff, e_) / ARCSEC, np.einsum("ij,ij->i", diff, n_) / ARCSEC
+        J = sJ(I.t[near]).reshape(-1, 2, 6)
+        S = np.einsum("nai,ij,nbj->nab", J, C, J)
+        a_, b_, c_ = S[:, 0, 0] + floor2, S[:, 0, 1], S[:, 1, 1] + floor2
+        d2 = (c_ * dx ** 2 - 2 * b_ * dx * dy + a_ * dy ** 2) / (a_ * c_ - b_ ** 2)
+        smaj = np.sqrt(np.maximum((a_ + c_) / 2 + np.sqrt(((a_ - c_) / 2) ** 2 + b_ ** 2) - floor2, 0))
+        hit = np.where((d2 <= o_["chi2"]) & (smaj <= o_["max_sigma"]))[0]
+        if len(hit):
+            th = I.t[near][hit]
+            dud = su(th, 1)                                   # d(unit vector)/day
+            pe = np.einsum("ij,ij->i", dud, e_[hit]) / ARCSEC / 24
+            pn = np.einsum("ij,ij->i", dud, n_[hit]) / ARCSEC / 24
+            Vp = sV(th)
+        for q, h in enumerate(hit):
+            j = int(near[h])
+            vra, vdec = float(I.vra[j]), float(I.vdec[j])
+            pred = math.hypot(pe[q], pn[q])
+            dv = None
+            if np.isfinite(vra):
+                dv = math.hypot(vra - pe[q], vdec - pn[q])
+                sv = max(0.5, max(0.5, float(I.frms[j])) * math.sqrt(12.0 / max(int(I.n[j]), 2)) / max(float(I.span_h[j]), 0.05))
+                if dv > 3 * sv + 0.2 * pred + 0.5:
+                    info["n_rate_rejected"] += 1
+                    continue
+            stn = I.stn_s[j]
+            ts = ds_t.get(stn, [])
+            t0, t1 = float(I.t[j]) - float(I.span_h[j]) / 48 - 0.003, float(I.t[j]) + float(I.span_h[j]) / 48 + 0.003
+            kind = "own" if stn in mine else "dataset" if any(t0 <= x <= t1 for x in ts) else "match"
+            band = I.band[j].decode().strip()
+            mag = float(I.mag[j]) if np.isfinite(I.mag[j]) else None
+            dmag = (mag + BAND_TO_V.get(band, 0.3) - float(Vp[q])) if mag is not None and np.isfinite(Vp[q]) else None
+            found.append(dict(j=j, trksub=I.trk[j].decode().strip(), stn=stn, mjd=float(I.t[j]), n=int(I.n[j]),
+                              span_h=float(I.span_h[j]), ra=float(I.ra[j]), dec=float(I.dec[j]), mag=mag, band=band,
+                              d2=float(d2[h]), off_e=float(dx[h]), off_n=float(dy[h]), smaj=float(smaj[h]),
+                              rate=math.hypot(vra, vdec) if dv is not None else None,
+                              rate_pa=math.degrees(math.atan2(vra, vdec)) % 360 if dv is not None else None,
+                              pred_rate=pred, pred_pa=math.degrees(math.atan2(pe[q], pn[q])) % 360, dv=dv, dmag=dmag,
+                              kind=kind, verified=None, fit_rms=None, new_rms=None, verify_note=None))
+    found.sort(key=lambda d: (d["kind"] != "match", d["d2"]))
+    found = found[:o_["keep"]]
+    if verify:
+        todo = [d for d in found if d["kind"] == "match"][:int(o_["verify"])]
+        for q, d in enumerate(todo):
+            if progress:
+                progress(f"ITF: {cid} — refitting with tracklet {q + 1}/{len(todo)}", k, n_c)
+            try:
+                with time_budget(o_["fit_timeout"]):
+                    ok, fr, nr, note = verify_tracklet(db, cid, orb, I.tracklet_lines(d["j"]), o_["itf_sigma"])
+            except SearchAbort as ex:
+                if str(ex) == "cancelled" or (getattr(_TL, "deadline", None) and time.time() > _TL.deadline):
+                    raise
+                d["verify_note"] = f"refit stopped after {o_['fit_timeout']:g} s (orbit too poorly constrained?)"
+                continue
+            if ok and d["smaj"] > o_["sure_sigma"]:
+                d.update(verified=None, fit_rms=fr, new_rms=nr,
+                         verify_note=note + f"; but the prediction was uncertain (1σ {d['smaj'] / 60:.1f}′), "
+                                            "so a fit is expected: a lead, not a confirmation")
+            else:
+                d.update(verified=1 if ok else 0, fit_rms=fr, new_rms=nr, verify_note=note)
+    return found, info
+
+
+def _itf_grid(I):
+    return np.arange(float(I.t.min()) - 2, float(I.t.max()) + 7, 5.0)
+
+
+def _itf_store(db, I, cid, o_, mine, grid, verify, progress=None, k=0, n_c=1):
+    """ITF search for one candidate; stores the result. Returns (state, message or None)."""
+    orb = db.orbit(cid)
+    if orb is None or orb.get("cov") is None or not np.all(np.isfinite(orb["cov"])) or not np.all(np.isfinite(orb["x"])):
+        return "skipped", None
+    now = utc_iso_now()
+    t_start = time.time()
+    try:
+        with time_budget(o_["cand_timeout"]):
+            found, info = _itf_one(db, I, cid, orb, grid, o_, mine, progress, verify, k, n_c)
+    except SearchAbort as ex:
+        if str(ex) == "cancelled":
+            raise
+        found, info = [], dict(n_index=len(I), searchable=None, timeout=True, itf_built=I.meta.get("built_at"),
+                               max_sigma=o_["max_sigma"])
+    except (RuntimeError, np.linalg.LinAlgError, FloatingPointError):
+        return "skipped", None
+    info["seconds"] = round(time.time() - t_start, 1)
+    with db.lock:
+        db.x("DELETE FROM prior_itf WHERE cand_id=?", (cid,))
+        for d in found:
+            db.x("""INSERT INTO prior_itf(cand_id,trksub,stn,mjd,n,span_h,ra,dec,mag,band,d2,off_e,off_n,smaj,rate,rate_pa,
+                    pred_rate,pred_pa,dv,dmag,kind,verified,fit_rms,new_rms,verify_note,lines,searched_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 (cid, d["trksub"], d["stn"], d["mjd"], d["n"], d["span_h"], d["ra"], d["dec"], d["mag"], d["band"],
+                  d["d2"], d["off_e"], d["off_n"], d["smaj"], d["rate"], d["rate_pa"], d["pred_rate"], d["pred_pa"], d["dv"],
+                  d["dmag"], d["kind"], d["verified"], d["fit_rms"], d["new_rms"], d["verify_note"],
+                  "\n".join(I.tracklet_lines(d["j"])), now))
+        db.x("INSERT OR REPLACE INTO prior_runs(cand_id,part,searched_at,info) VALUES (?,?,?,?)", (cid, "itf", now, json.dumps(info)))
+        db.commit()
+    other = [d for d in found if d["kind"] == "match"]
+    ver = [d for d in other if d["verified"]]
+    state = "timed out" if info.get("timeout") else "too uncertain" if info.get("too_uncertain") else \
+        "verified" if ver else "match" if other else "clear"
+    msg = None
+    if other:
+        msg = (f"{cid}: {len(other)} ITF tracklet{'s' if len(other) != 1 else ''} from other stations"
+               + (f", {len(ver)} confirmed by a refit" if ver else "")
+               + " — best: " + ", ".join(f"{d['trksub']} {d['stn']} {mjd_to_iso(d['mjd'], 0)[:10]}" for d in (ver or other)[:2]))
+    return state, msg
+
+
+def _itf_summary(res, n_index, o_, n_already):
+    counts, msgs, by = {}, [], {}
+    for cid, state, msg in res:
+        counts[state] = counts.get(state, 0) + 1
+        by.setdefault(state, []).append(cid)
+        if msg:
+            msgs.append(msg)
+    if n_already:
+        counts["already searched"] = n_already
+    sk = by.get("skipped", [])
+    head = f"ITF ({n_index:,} slow tracklets indexed): " + ", ".join(f"{v} {k}" for k, v in sorted(counts.items()) if k != "skipped")
+    if sk:
+        head += f"; {len(sk)} skipped (no usable orbit with covariance: {', '.join(sk[:5])}{'…' if len(sk) > 5 else ''})"
+    out = [head]
+    if by.get("too uncertain"):
+        out.append(f"Not searched, prediction uncertainty above {o_['max_sigma'] / 60:g}′ (1σ) at every ITF epoch: "
+                   + ", ".join(by["too uncertain"]))
+    if by.get("timed out"):
+        out.append(f"Stopped after the time limit ({o_['cand_timeout']:g} s): " + ", ".join(by["timed out"]))
+    return out + msgs
+
+
+def itf_search(db, index, cids=None, opts=None, progress=None, verify=True, resume=False):
+    """Look for each candidate in the ITF index (in this process); store matches; return messages."""
+    o_ = dict(PRIOR_DEFAULTS, **(opts or {}))
+    I = index
+    if not len(I):
+        return ["The ITF index is empty."]
+    mine, grid = own_stations(db), _itf_grid(I)
+    todo, n_already = _todo(db, "itf", cids or db.candidate_ids(), resume, itf_built=I.meta.get("built_at"), max_sigma=o_["max_sigma"])
+    res = []
+    for k, cid in enumerate(todo):
+        if progress:
+            progress(f"ITF: {cid}", k, len(todo))
+        res.append((cid,) + _itf_store(db, I, cid, o_, mine, grid, verify, progress, k, len(todo)))
+    return _itf_summary(res, len(I), o_, n_already)
+
+
+# -- running the candidates in a separate process ---------------------------------------
+# A candidate whose computation gets stuck where Python can't interrupt it (e.g. inside a numerical
+# library) would freeze a thread for good; a worker process can always be stopped.  One worker handles
+# the candidates one after the other; it is killed and replaced when a candidate exceeds its time limit
+# or when the search is cancelled.
+def _prior_worker(conn, db_path, part, src, opts, verify):
+    try:
+        db = DB(db_path)
+        o_ = dict(PRIOR_DEFAULTS, **(opts or {}))
+        if part == "known":
+            K = KnownOrbits(parse_mpcorb(src, q_min=5.0))
+            stamp = opts.get("_stamp")
+        else:
+            I = ITFIndex(src)
+            mine, grid = own_stations(db), _itf_grid(I)
+        conn.send(("ready",))
+        while True:
+            job = conn.recv()
+            if job is None:
+                break
+            cid, k, n = job
+
+            def prog(msg, done=None, total=None):
+                conn.send(("progress", msg))
+            if os.environ.get("TNOTRACK_TEST_HANG") == cid:   # test hook: simulate a computation that never returns
+                time.sleep(1e6)
+            try:
+                if part == "known":
+                    with time_budget(o_["cand_timeout"]):
+                        r = _known_one(db, K, cid, o_, stamp, utc_iso_now())
+                else:
+                    r = _itf_store(db, I, cid, o_, mine, grid, verify, prog, k, n)
+                conn.send(("done",) + tuple(r))
+            except SearchAbort:
+                conn.send(("done", "timed out", None))
+            except Exception as ex:            # report and go on with the next candidate
+                conn.send(("done", "error", f"{cid}: {type(ex).__name__}: {ex}"))
+    except (EOFError, BrokenPipeError, KeyboardInterrupt):
+        pass
+
+
+def _mark_timeout(db, part, cid, o_, extra=None):
+    info = dict(timeout=True, searchable=None, max_sigma=o_.get("max_sigma"), killed=True, **(extra or {}))
+    db.x("INSERT OR REPLACE INTO prior_runs(cand_id,part,searched_at,info) VALUES (?,?,?,?)", (cid, part, utc_iso_now(), json.dumps(info)))
+    if part == "itf":
+        db.x("DELETE FROM prior_itf WHERE cand_id=?", (cid,))
+    db.commit()
+
+
+def run_candidates(db, part, src, cids, o_, verify, progress, label):
+    """Search `cids` for one part ('known' or 'itf') in a worker process. Returns [(cid, state, msg)]."""
+    import multiprocessing as mp
+    if not os.environ.get("TNOTRACK_INPROCESS"):
+        try:
+            return _run_in_worker(db, part, src, cids, o_, verify, progress, label, mp)
+        except RuntimeError as ex:
+            if "could not start" not in str(ex):
+                raise
+            print(f"[mpcsearch] {ex}: searching in the main process instead (no protection against a stuck candidate)",
+                  file=sys.stderr)
+    # in this process (debugging, or when no worker process can be started)
+    if part == "known":
+        K, stamp = KnownOrbits(parse_mpcorb(src, q_min=5.0)), o_.get("_stamp")
+        run = lambda cid, k: _known_one(db, K, cid, o_, stamp, utc_iso_now())
+    else:
+        I = ITFIndex(src)
+        mine, grid = own_stations(db), _itf_grid(I)
+        run = lambda cid, k: _itf_store(db, I, cid, o_, mine, grid, verify, progress, k, len(cids))
+    out = []
+    for k, cid in enumerate(cids):
+        progress(f"{label}: {cid}", k, len(cids))
+        with time_budget(o_["cand_timeout"]):
+            try:
+                out.append((cid,) + tuple(run(cid, k)))
+            except SearchAbort as ex:
+                if str(ex) == "cancelled":
+                    raise
+                _mark_timeout(db, part, cid, o_)
+                out.append((cid, "timed out", None))
+    return out
+
+
+def _run_in_worker(db, part, src, cids, o_, verify, progress, label, mp):
+    db.commit()
+    ctx = mp.get_context("spawn")
+    worker = [None, None]
+
+    def stop(kill=False):
+        p, c = worker
+        if p is None:
+            return
+        try:
+            if kill:
+                p.kill()
+            else:
+                c.send(None)
+                p.join(5)
+                if p.is_alive():
+                    p.kill()
+        except Exception:
+            pass
+        worker[0] = worker[1] = None
+
+    def start():
+        a, b = ctx.Pipe()
+        p = ctx.Process(target=_prior_worker, args=(b, str(db.path), part, str(src), dict(o_), verify), daemon=True)
+        p.start()
+        b.close()
+        worker[0], worker[1] = p, a
+        t0 = time.time()
+        while not a.poll(0.25):
+            try:
+                abort_check()
+            except SearchAbort:
+                stop(kill=True)
+                raise
+            if not p.is_alive():
+                stop(kill=True)
+                raise RuntimeError("the search worker process could not start")
+            progress(f"{label}: starting the worker process ({time.time() - t0:.0f} s)", None, None)
+        try:
+            a.recv()
+        except (EOFError, OSError):
+            stop(kill=True)
+            raise RuntimeError("the search worker process could not start") from None
+    out = []
+    hard = o_["cand_timeout"] * 1.2 + 10.0           # the worker's own limit plus a margin
+    try:
+        for k, cid in enumerate(cids):
+            progress(f"{label}: {cid}", k, len(cids))
+            if worker[0] is None:
+                start()
+            p, c = worker
+            c.send((cid, k, len(cids)))
+            t0, stage = time.time(), f"{label}: {cid}"
+            while True:
+                try:
+                    abort_check()
+                except SearchAbort:
+                    stop(kill=True)
+                    raise
+                got = None
+                try:
+                    if c.poll(0.25):
+                        got = c.recv()
+                except (EOFError, OSError):
+                    got = ("died",)
+                if got and got[0] == "progress":
+                    stage = got[1]
+                    progress(stage, k, len(cids))
+                    continue
+                if got and got[0] == "done":
+                    out.append((cid, got[1], got[2]))
+                    break
+                el = time.time() - t0
+                if got or not p.is_alive() or el > hard:
+                    stop(kill=True)
+                    _mark_timeout(db, part, cid, o_)
+                    out.append((cid, "timed out", f"{cid}: stopped after {el:.0f} s ({stage}); the search went on with the next candidate"))
+                    print(f"[mpcsearch] {cid}: no answer after {el:.0f} s during '{stage}', worker restarted", file=sys.stderr)
+                    break
+                if el > 5:
+                    progress(f"{stage} ({el:.0f} s)", k, len(cids))
+    finally:
+        stop()
+    return out
+
+
+def prior_search(db, known=True, itf=True, download=False, distant_src=None, itf_src=None, cids=None, opts=None,
+                 progress=None, verify=True, cancel=None, resume=False):
+    """Fetch (if needed) the MPC files and run the searches. Returns messages.
+    `cancel`: a threading.Event; setting it stops the search (SearchAbort("cancelled")) - results already stored are kept.
+    `resume`: skip candidates already searched with the same files and settings."""
+    old = getattr(_TL, "cancel", None)
+    _TL.cancel = cancel
+    try:
+        return _prior_search(db, known, itf, download, distant_src, itf_src, cids, opts, progress, verify, resume)
+    finally:
+        _TL.cancel = old
+
+
+def _prior_search(db, known, itf, download, distant_src, itf_src, cids, opts, progress, verify, resume):
+    o_ = dict(PRIOR_DEFAULTS, **(opts or {}))
+    d = mpc_dir(db)
+    msgs = []
+    user_progress = progress
+
+    def progress(msg, done=None, total=None):
+        abort_check()
+        if user_progress:
+            user_progress(msg, done, total)
+    say = progress
+
+    def fetch(src, dest, label):
+        try:
+            download_file(src, dest, dl_prog(label))
+        except (urllib.error.URLError, OSError, TimeoutError) as ex:
+            raise ValueError(f"could not get {src} ({getattr(ex, 'reason', None) or ex}). You can download it with a web browser "
+                             f"and give the file with --distant / --itf (command line), or put it in {d} as {dest.name}") from None
+
+    def dl_prog(label):
+        return lambda got, total: say(f"downloading {label}: {got / 1e6:.1f}" + (f" / {total / 1e6:.1f}" if total else "") + " MB",
+                                      got if total else None, total or None)
+    if known:
+        src = distant_src or MPC_DISTANT_URL
+        path = d / ("MPCORB.DAT.gz" if str(src).endswith(".gz") else "MPCORB.DAT" if "MPCORB" in str(src).upper() else "Distant.txt")
+        last = db.get_meta("prior_known_path")
+        if not distant_src and not download and last and Path(last).exists():
+            path = Path(last)                                  # the orbit file used last time
+        if distant_src or download or not path.exists():
+            fetch(src, path, path.name)
+            msgs.append(f"{'downloaded' if '://' in str(src) else 'copied'} {path.name}")
+        say("reading the known-object orbits", None, None)
+        objs = parse_mpcorb(path, q_min=5.0)
+        db.set_meta("prior_known_file", json.dumps(dict(_file_info(path) or {}, n_orbits=len(objs))))
+        db.set_meta("prior_known_path", str(path))
+        db.commit()
+        fi = _file_info(path) or {}
+        stamp = f"{path.name} {fi.get('mtime')} {fi.get('size')}"
+        todo, n_already = _todo(db, "known", cids or db.candidate_ids(), resume, stamp=stamp)
+        res = run_candidates(db, "known", path, todo, dict(o_, _stamp=stamp), verify, progress, "known objects")
+        msgs += _known_summary(res, len(objs), n_already)
+        progress("known objects: done", len(todo), len(todo))
+    if itf:
+        src = itf_src or MPC_ITF_URL
+        raw = d / ("itf.txt.gz" if str(src).endswith(".gz") else "itf.txt")
+        idx = d / "itf_slow.npz"
+        if itf_src or download or not raw.exists():
+            fetch(src, raw, "the ITF")
+            msgs.append(f"{'downloaded' if '://' in str(src) else 'copied'} the ITF")
+            for other in (d / "itf.txt", d / "itf.txt.gz"):
+                if other != raw and other.exists():
+                    other.unlink()
+        rebuild = not idx.exists() or idx.stat().st_mtime < raw.stat().st_mtime
+        if not rebuild:
+            try:
+                I = ITFIndex(idx)
+                rebuild = I.meta.get("max_rate") != o_["max_rate"] or Path(I.meta.get("source") or "").resolve() != raw.resolve()
+            except Exception:
+                rebuild = True
+        if rebuild:
+            say("indexing the ITF", None, None)
+            meta = build_itf_index(raw, idx, o_["max_rate"], progress=progress)
+            msgs.append(f"ITF indexed: {meta['n_lines']:,} lines, {meta['n_tracklets']:,} tracklets, "
+                        f"{meta['n_kept']:,} moving at most {meta['max_rate']:g}\"/h (or single positions)")
+            I = ITFIndex(idx)
+        db.set_meta("prior_itf_file", json.dumps(dict(I.meta, index=str(idx))))
+        db.commit()
+        todo, n_already = _todo(db, "itf", cids or db.candidate_ids(), resume, itf_built=I.meta.get("built_at"), max_sigma=o_["max_sigma"])
+        res = run_candidates(db, "itf", idx, todo, o_, verify, progress, "ITF")
+        msgs += _itf_summary(res, len(I), o_, n_already)
+        progress("ITF: done", len(todo), len(todo))
+    return msgs
+
+
+def prior_purge(db, cids=None, files=False):
+    """Delete stored MPC-search results (all, or for `cids`); with files=True also the downloaded MPC files and the ITF index."""
+    q = "" if not cids else f" WHERE cand_id IN ({','.join('?' * len(cids))})"
+    a = tuple(cids or ())
+    with db.lock:
+        n = {t: db.x(f"DELETE FROM {t}{q}", a).rowcount for t in ("prior_known", "prior_itf", "prior_runs")}
+        msgs = [f"Removed the MPC-search results of {'all candidates' if not cids else ', '.join(cids)} "
+                f"({n['prior_known']} known-object and {n['prior_itf']} ITF entries)."]
+        if files:
+            d = mpc_dir(db)
+            gone = []
+            for f in ("Distant.txt", "MPCORB.DAT", "MPCORB.DAT.gz", "itf.txt", "itf.txt.gz", "itf_slow.npz"):
+                if (d / f).exists():
+                    (d / f).unlink()
+                    gone.append(f)
+            for k in ("prior_known_file", "prior_known_path", "prior_itf_file"):
+                db.x("DELETE FROM meta WHERE k=?", (k,))
+            msgs.append("Deleted " + (", ".join(gone) if gone else "no files") + f" in {d}; the next search downloads them again.")
+        db.commit()
+    return msgs
+
+
+def opposition_mjd(mjd, ra_deg, dec_deg):
+    """MJD of the opposition of the apparition containing each time (object at RA/Dec; ecliptic longitudes)."""
+    m = np.atleast_1d(np.asarray(mjd, float))
+    sun = eq_to_ecl(-earth_helio(utc_to_tdb(m)))
+    obj = eq_to_ecl(radec_to_vec(np.radians(np.broadcast_to(ra_deg, m.shape)), np.radians(np.broadcast_to(dec_deg, m.shape))))
+    phi = (np.degrees(np.arctan2(obj[:, 1], obj[:, 0]) - np.arctan2(sun[:, 1], sun[:, 0]))) % 360.0
+    return m + (phi - 180.0) * 366.0 / 360.0          # (object - Sun) longitude falls ~0.985 deg/day for a distant object
+
+
+def _nights(mjds):
+    """Number of nights: observation groups separated by more than 12 hours."""
+    t = sorted(mjds)
+    return 0 if not t else 1 + sum(1 for a, b in zip(t, t[1:]) if b - a > 0.5)
+
+
+def credit_analysis(rows, first_own, ref_pos):
+    """Discovery credit (MPEC 2010-U20 rules: the discovery opposition is the earliest with >= 2 nights; credit goes to
+    the first observations submitted at that opposition, ITF ones included).
+    rows: ITF matches of one candidate (dicts with mjd, ra, dec, kind, verified, stn, trksub).
+    first_own: MJD of your network's first observation (None: not observed yet, use today); ref_pos: (ra, dec) for it.
+    Returns dict(state=ok|yours|at risk|taken, note, oppositions=[...])."""
+    use = [r for r in rows if r["kind"] in ("match", "own", "dataset")]
+    if not use:
+        return dict(state="ok", note="no ITF tracklet of it", oppositions=[])
+    ref = first_own if first_own is not None else now_mjd()
+    t_opp = opposition_mjd([r["mjd"] for r in use], [r["ra"] for r in use], [r["dec"] for r in use])
+    ref_opp = float(opposition_mjd([ref], ref_pos[0], ref_pos[1])[0]) if ref_pos else ref
+    order = np.argsort(t_opp)
+    groups, cur = [], []
+    for i in order:
+        if cur and t_opp[i] - t_opp[cur[-1]] > 120:
+            groups.append(cur)
+            cur = []
+        cur.append(i)
+    groups.append(cur)
+    opps, state, note = [], "ok", "no opposition before yours has two nights of ITF tracklets"
+    rank = {"ok": 0, "yours": 1, "at risk": 2, "taken": 3}
+    for g in groups:
+        rr = sorted((use[i] for i in g), key=lambda r: r["mjd"])
+        topp = float(np.median(t_opp[g]))
+        conf = [r for r in rr if r["kind"] in ("own", "dataset") or r.get("verified")]
+        o = dict(opposition=mjd_to_iso(topp, 0)[:7], n=len(rr), nights=_nights(r["mjd"] for r in rr),
+                 confirmed_nights=_nights(r["mjd"] for r in conf), first=mjd_to_iso(rr[0]["mjd"], 0)[:10],
+                 first_stn=rr[0]["stn"], first_kind=rr[0]["kind"], stations=sorted({r["stn"] for r in rr}),
+                 current=abs(topp - ref_opp) <= 120)
+        opps.append(o)
+        if o["current"]:
+            early = [r for r in rr if r["kind"] != "own" and r["mjd"] < ref - 0.5]
+            if early and first_own is not None and rank[state] < rank["at risk"]:
+                state = "at risk"
+                note = (f"{early[0]['stn']} observed it on {mjd_to_iso(early[0]['mjd'], 0)[:10]}, at your opposition and before you: "
+                        f"if submitted first, that ITF tracklet takes the credit once the opposition has two nights")
+            continue
+        if topp > ref_opp:
+            continue
+        who = "your network" if rr[0]["kind"] == "own" else "the discovery team" if rr[0]["kind"] == "dataset" else rr[0]["stn"]
+        if o["confirmed_nights"] >= 2:
+            st = "yours" if rr[0]["kind"] == "own" else "taken"
+            nt = (f"{o['opposition']} opposition has {o['confirmed_nights']} nights of ITF tracklets ({', '.join(o['stations'])}): "
+                  f"that is the discovery opposition, credit likely to {who} (first: {o['first']})")
+        elif o["nights"] >= 2:
+            st = "at risk"
+            nt = (f"{o['opposition']} opposition has {o['nights']} nights of ITF tracklets ({', '.join(o['stations'])}), "
+                  f"not all confirmed by a refit: credit possibly to {who}")
+        else:
+            continue
+        if rank[st] > rank[state]:                     # the most serious case; the earliest opposition among equals
+            state, note = st, nt
+    return dict(state=state, note=note, oppositions=opps)
+
+
+def prior_credit(db):
+    """{cand_id: credit analysis} for candidates with ITF matches."""
+    by = {}
+    for r in db.q("SELECT cand_id, mjd, ra, dec, kind, verified, stn, trksub FROM prior_itf"):
+        by.setdefault(r["cand_id"], []).append(dict(r))
+    if not by:
+        return {}
+    mine = own_stations(db)
+    first = {}
+    for r in db.q("SELECT cand_id, mjd_utc, ra, dec, stn FROM observations WHERE source!='dataset' AND excluded=0 ORDER BY mjd_utc"):
+        if r["cand_id"] in by and r["cand_id"] not in first and (r["stn"] or "").upper() in mine:
+            first[r["cand_id"]] = (r["mjd_utc"], r["ra"], r["dec"])
+    last = {r[0]: (r[1], r[2]) for r in db.q(
+        "SELECT o.cand_id, o.ra, o.dec FROM observations o JOIN (SELECT cand_id, max(mjd_utc) m FROM observations GROUP BY cand_id) l "
+        "ON o.cand_id=l.cand_id AND o.mjd_utc=l.m")}
+    out = {}
+    for cid, rows in by.items():
+        f = first.get(cid)
+        out[cid] = credit_analysis(rows, f[0] if f else None, (f[1], f[2]) if f else last.get(cid))
+    return out
+
+
+def prior_flags(db):
+    """{cand_id: flags} summarising the MPC search (identified / ITF matches from other stations)."""
+    out = {}
+
+    def F(cid):
+        return out.setdefault(cid, dict(known=None, desig=None, known_rms=None, itf=None, n_itf=0, n_ver=0, n_own=0,
+                                        n_dataset=0, searched_known=None, searched_itf=None))
+    for r in db.q("SELECT cand_id, part, searched_at FROM prior_runs"):
+        F(r[0])["searched_" + r[1]] = r[2]
+    for r in db.q("SELECT cand_id, desig, kind, rms, link_rms FROM prior_known WHERE kind IN ('identified','linked') ORDER BY rms"):
+        f = F(r[0])
+        if f["known"] is None:
+            f.update(known=r[2], desig=r[1], known_rms=r[3] if r[2] == "identified" else r[4])
+    for r in db.q("SELECT cand_id, kind, COALESCE(verified,0), count(*) FROM prior_itf GROUP BY 1,2,3"):
+        f = F(r[0])
+        if r[1] == "match":
+            f["n_itf"] += r[3]
+            if r[2]:
+                f["n_ver"] += r[3]
+        elif r[1] == "own":
+            f["n_own"] += r[3]
+        elif r[1] == "dataset":
+            f["n_dataset"] += r[3]
+    for f in out.values():
+        f["itf"] = "verified" if f["n_ver"] else "match" if f["n_itf"] else None
+        f.setdefault("credit", None)
+    for cid, c in prior_credit(db).items():
+        F(cid).update(credit=c["state"] if c["state"] not in ("ok",) else None, credit_note=c["note"])
+    return out
+
+
+def prior_flag_text(f):
+    """Short text flag for tables and the command line."""
+    if not f:
+        return ""
+    t = []
+    if f.get("known") in ("identified", "linked"):
+        t.append(f"= {f['desig']}")
+    if f.get("credit") == "taken":
+        t.append("credit taken?")
+    elif f.get("credit") == "at risk":
+        t.append("credit at risk")
+    if f.get("itf") == "verified":
+        t.append(f"ITF ✓{f['n_ver']}")
+    elif f.get("itf") == "match":
+        t.append(f"ITF ?{f['n_itf']}")
+    return " ".join(t)
+
+
+def prior_payload(db):
+    st = candidate_status(db)
+    flags = prior_flags(db)
+    known, itf, runs = {}, {}, {}
+    for r in db.q("SELECT * FROM prior_known ORDER BY cand_id, rms"):
+        known.setdefault(r["cand_id"], []).append(dict(r))
+    for r in db.q("SELECT * FROM prior_itf ORDER BY cand_id, kind!='match', d2"):
+        d = dict(r)
+        d["date"] = mjd_to_iso(d["mjd"], 0).replace("T", " ")[:16]
+        itf.setdefault(r["cand_id"], []).append(d)
+    for r in db.q("SELECT * FROM prior_runs"):
+        runs.setdefault(r["cand_id"], {})[r["part"]] = dict(at=r["searched_at"], **json.loads(r["info"] or "{}"))
+    credit = prior_credit(db)
+    rows = []
+    for cid in db.candidate_ids():
+        s = st.get(cid, {})
+        c = db.candidate(cid) or {}
+        rows.append(dict(cid=cid, status=s.get("status", "open"), priority=bool(s.get("priority")), designation=c.get("designation"),
+                         flags=flags.get(cid), known=known.get(cid, []), itf=itf.get(cid, []), runs=runs.get(cid, {}),
+                         credit=credit.get(cid)))
+    files = {}
+    for k in ("known", "itf"):
+        v = db.get_meta(f"prior_{k}_file")
+        files[k] = json.loads(v) if v else None
+    return dict(rows=rows, flags=flags, files=files, colors=dict(PRIOR_COLORS, **{"credit " + k: v for k, v in CREDIT_COLORS.items()}), own=sorted(own_stations(db)),
+                object_url=MPC_OBJECT_URL, defaults=PRIOR_DEFAULTS,
+                last=db.q("SELECT max(searched_at) FROM prior_runs")[0][0])
+
+
 def alt_series(site, vec, mjd_utc):
     """Altitude (deg) of J2000 direction vectors vec (g,3) at matching times (g,)."""
     vd = j2000_to_date(vec, utc_to_tt(mjd_utc))
@@ -2180,6 +3610,8 @@ def plan_night(db, site, date, lim_mag=None, min_alt=None, fov=None, sun_limit=-
         if pri:
             score += SCORE["priority"]
             tags.insert(0, "★ priority")
+        if st.get("mpc"):
+            tags.insert(0, "MPC " + st["mpc"])
         if site.code in assigned:
             score += SCORE["assigned_here"]
             tags.insert(0, f"assigned to {site.code}")
@@ -2861,7 +4293,7 @@ def init_payload(db, window_days, read_only=False):
     return dict(version=__version__, stations=st, statuses=list(STATUS_RANK), colors=STATUS_COLORS,
                 log_statuses=LOG_STATUSES, candidates=db.candidate_ids(), backend=ephemeris_backend(),
                 n_orbits=len(db.q("SELECT 1 FROM orbits")), window_days=window_days, status_help=STATUS_HELP,
-                read_only=read_only,
+                read_only=read_only, prior_max_sigma=PRIOR_DEFAULTS["max_sigma"] / 60.0,
                 planets={k: _STANDISH[k] for k in ("emb", "jupiter", "saturn", "uranus", "neptune")})
 
 
@@ -2964,6 +4396,7 @@ def build_static_app(db, codes, date_arg=None, nights=1, window=30, plan_fn=None
             data["nightdata"].setdefault(code, {})[D] = nd
         data["promising"][D] = promising_payload(promising_list(plans, seasons), status, D, window)
     data["wamo"] = wamo_payload(db)
+    data["prior"] = prior_payload(db)
     for cid in db.candidate_ids():
         data["cands"][cid] = cand_static(db, cid, status.get(cid))
         data["psv"][cid] = export_psv(db.observations(cid), cid)
@@ -3044,6 +4477,9 @@ svg text{fill:var(--mut);font-size:10px}pre{font:12px/1.4 ui-monospace,Menlo,Con
 .empty{padding:30px;text-align:center;color:var(--mut)}
 .star{cursor:pointer;font-size:16px;color:var(--line);user-select:none;text-align:center}.star.on{color:#f5b301}
 .asg{display:inline-block;border-radius:5px;padding:0 5px;font-size:11px;border:1px solid var(--line);margin-right:2px;background:var(--card)}
+.mflag{display:inline-block;color:#fff;border-radius:4px;padding:0 4px;font-size:10.5px;line-height:16px;margin-left:4px;white-space:nowrap;font-weight:600;vertical-align:1px}
+.jobbox{border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:6px 0;background:var(--card)}.jobbar{height:6px;background:var(--line);border-radius:3px;margin-top:6px;overflow:hidden}.jobbar>div{height:100%;background:var(--acc)}
+.prfiles{display:flex;flex-wrap:wrap;gap:4px 18px;margin:2px 0 8px}table.prd td,table.prd th{vertical-align:top}
 .asg.here{background:var(--acc);color:#fff;border-color:var(--acc)}
 .chk{display:flex;flex-direction:row;align-items:center;gap:5px;font-size:12px}
 .btnrow{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}.btnrow label.chk{padding:3px 8px;border:1px solid var(--line);border-radius:7px}
@@ -3085,7 +4521,7 @@ table.trk td{white-space:normal}
 <div id="robanner"></div>
 <main>
   <section>
-    <div class="tabs"><button class="tab" data-v="station">Station plan</button><button class="tab" data-v="promising">Most promising · all stations</button><button class="tab" data-v="sky">Sky map</button><button class="tab" data-v="mpc">MPC status</button></div>
+    <div class="tabs"><button class="tab" data-v="station">Station plan</button><button class="tab" data-v="promising">Most promising · all stations</button><button class="tab" data-v="sky">Sky map</button><button class="tab" data-v="mpc">MPC status</button><button class="tab" data-v="prior" title="Is the candidate already known to the MPC, or in the Isolated Tracklet File?">MPC search</button></div>
     <div id="summary" class="mut"></div>
     <div class="fbar" id="fbar">
       <label class="sl" title="Show only candidates at least this bright">V ≤ <b id="vval">any</b><input type="range" id="vmax" step="0.1" min="18" max="26" value="26"></label>
@@ -3099,6 +4535,7 @@ table.trk td{white-space:normal}
     <div class="toolbar"><span id="chips"></span>
       <label class="chk"><input type="checkbox" id="onlypri"> ★ only</label>
       <label class="chk"><input type="checkbox" id="onlymine"> assigned to this station</label>
+      <label class="chk" title="hide candidates the MPC search found as a known object, or with ITF tracklets from other stations that fit the orbit"><input type="checkbox" id="hidempc"> hide MPC matches</label>
       <label class="chk"><input type="checkbox" id="showall"> include too faint / not observable</label>
       <input id="filter" placeholder="filter…" style="width:150px"><span id="count" class="mut small"></span></div>
     <div class="tablewrap"><table id="tbl"><thead></thead><tbody></tbody></table></div>
@@ -3110,6 +4547,16 @@ table.trk td{white-space:normal}
       <label class="chk rw"><input type="checkbox" id="wamoall"> include published</label>
       <a class="ghost" href="https://minorplanetcenter.net/wamo/" target="_blank" rel="noopener">WAMO web page ↗</a><span id="wamonote" class="small mut"></span></div>
       <div class="tablewrap"><table id="mtbl"><thead></thead><tbody></tbody></table></div></div>
+    <div id="v-prior" hidden><div class="toolbar"><button class="pri rw" id="prbtn" title="Compare the candidates with the MPC's known distant objects and search the Isolated Tracklet File">Search the MPC</button>
+      <input class="rw" id="prcand" placeholder="all candidates" style="width:130px" title="leave empty for all candidates, or give one or more IDs (e.g. C033, C504)">
+      <label class="chk rw"><input type="checkbox" id="prknown" checked> known objects</label><label class="chk rw"><input type="checkbox" id="pritf" checked> Isolated Tracklet File</label>
+      <label class="chk rw" title="otherwise the files downloaded last time are reused"><input type="checkbox" id="prdl"> download fresh files</label>
+      <label class="chk rw" title="continue an interrupted search: candidates already searched with the same files and settings are skipped"><input type="checkbox" id="prresume"> skip candidates already searched</label>
+      <label class="chk rw" title="search the ITF only in the years where the predicted 1σ uncertainty is at most this (short arcs: only near their arc)">ITF where 1σ ≤ <input id="prsig" type="number" min="0.5" max="45" step="0.5" style="width:52px"> ′</label>
+      <label class="chk"><input type="checkbox" id="prall"> show candidates without matches</label>
+      <button class="ghost rw" id="prpurge" title="delete the stored results (of the candidates in the box, or all)">Clear results…</button><span id="prnote" class="small mut"></span></div>
+      <div id="prfiles" class="small mut prfiles"></div><div id="prjob"></div>
+      <div class="tablewrap"><table id="prtbl"><thead></thead><tbody></tbody></table></div></div>
   </section>
   <aside>
     <div class="panel"><h3>Progress</h3><div id="bar" class="bar"></div><div id="legend" class="legend"></div>
@@ -3136,6 +4583,8 @@ function staticApi(p,body){
   case '/api/init':return S.init;
   case '/api/progress':return S.progress;
   case '/api/wamo':return S.wamo||{candidates:[],colors:{},last:null};
+  case '/api/prior':return S.prior||{rows:[],flags:{},files:{},colors:{},own:[],last:null};
+  case '/api/prior/status':return {running:false};
   case '/api/plan':return need((S.plans[site]||{})[date],`The night of ${date} at ${site}`);
   case '/api/promising':return need(S.promising[date],`The night of ${date}`);
   case '/api/skymap':return {svg:need((S.sky[site]||{})[date],`The sky map for ${date}`)};
@@ -3179,10 +4628,13 @@ async function init(){
   $('#date').min=S.dates[0];$('#date').max=S.dates[S.dates.length-1];$('#date').value=S.default_date;
   $('#lim').disabled=true;$('#minalt').disabled=true;$('#lim').title=$('#minalt').title='fixed in a snapshot';$('#ver').textContent='v'+INIT.version+' · report'}
  VIEW=LS.get(RO?'tt_view_ro':'tt_view')||(RO?'promising':'station');document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.dataset.v==VIEW));
- ['station','promising','sky','mpc'].forEach(k=>$('#v-'+k).hidden=k!=VIEW);
+ ['station','promising','sky','mpc','prior'].forEach(k=>$('#v-'+k).hidden=k!=VIEW);
  $('#tonight').onclick=()=>{$('#date').value='';refresh()};
  $('#rank').onchange=()=>{LS.set('tt_rank',$('#rank').value);sortKey=null;renderTable()};
  $('#showall').onchange=renderTable;$('#filter').oninput=renderTable;$('#onlypri').onchange=renderTable;$('#onlymine').onchange=renderTable;
+ $('#hidempc').checked=LS.get('tt_hidempc')=='1';$('#hidempc').onchange=()=>{LS.set('tt_hidempc',$('#hidempc').checked?'1':'0');renderTable();if(PROM)renderPromising()};
+ $('#prbtn').onclick=()=>runPrior();$('#prpurge').onclick=purgePrior;$('#prcand').oninput=renderPrior;$('#prcand').onkeydown=e=>{if(e.key=='Enter')runPrior()};$('#prall').onchange=renderPrior;$('#prsig').value=LS.get('tt_prsig')||(INIT.prior_max_sigma||5);
+ try{PRIOR=await api('/api/prior');PFLAGS=PRIOR.flags||{}}catch(e){}
  $('#wamobtn').onclick=wamoCheck;$('#stbtn').onclick=openStations;$('#impbtn').onclick=openImport;$('#trkbtn').onclick=openTracklet;
  $('#modalbg').onclick=e=>{if(e.target.id=='modalbg')closeModal()};
  document.addEventListener('keydown',e=>{if(e.key=='Escape'){closeModal();closeDrawer()}});
@@ -3196,10 +4648,10 @@ function fillStations(){const sel=$('#station');const cur=sel.value||LS.get('tt_
  const r=$('#replink');r.href='/report.html?site='+encodeURIComponent(INIT.stations.map(s=>s.code).join(','))}
 async function refresh(){await Promise.all([loadPlan(),loadProgress()]);await loadView();if(SEL&&$('#drawer').classList.contains('open'))openCand(SEL);
  if(!RO)$('#replink').href='/report.html?'+new URLSearchParams({site:INIT.stations.map(s=>s.code).join(','),date:$('#date').value})}
-function fbarVis(){const m=VIEW==='mpc';$('#fbar').style.display=m?'none':'';$('#summary').style.display=m?'none':''}
+function fbarVis(){const m=VIEW==='mpc'||VIEW==='prior';$('#fbar').style.display=m?'none':'';$('#summary').style.display=m?'none':''}
 function setView(v){VIEW=v;LS.set(RO?'tt_view_ro':'tt_view',v);document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.dataset.v==v));
- ['station','promising','sky','mpc'].forEach(k=>$('#v-'+k).hidden=k!=v);loadView()}
-async function loadView(){fbarVis();if(VIEW=='promising')await loadPromising();else if(VIEW=='sky')await loadSky();else if(VIEW=='mpc')await loadMPC()}
+ ['station','promising','sky','mpc','prior'].forEach(k=>$('#v-'+k).hidden=k!=v);loadView()}
+async function loadView(){fbarVis();if(VIEW=='promising')await loadPromising();else if(VIEW=='sky')await loadSky();else if(VIEW=='mpc')await loadMPC();else if(VIEW=='prior')await loadPrior()}
 let WAMO=null;const WOPEN=new Set();
 async function loadMPC(){try{WAMO=await api('/api/wamo')}catch(e){$('#wamonote').textContent='Error: '+e.message;return}renderMPC()}
 function wbadge(ch){const st=ch?ch.state:'unchecked',c=(WAMO&&WAMO.colors[st])||'#9aa0a6';return `<span class="pill" style="background:${c}">${esc(st.replace('_',' '))}</span>`}
@@ -3223,6 +4675,87 @@ function copyLines(u){let t='';for(const g of WAMO.candidates)for(const e of g.e
 async function wamoCheck(){const b=$('#wamobtn');b.disabled=true;$('#wamonote').innerHTML='<span class="spin"></span>Asking the MPC…';
  try{const r=await api('/api/wamo/check',{all:$('#wamoall').checked});toast(r.messages[0]||'Done')}catch(e){toast(e.message,true);$('#wamonote').textContent='WAMO: '+e.message}
  b.disabled=false;await loadMPC();loadProgress()}
+let PRIOR=null,PFLAGS={},PPOLL=null,PWAS=false,PFOCUS=new Set();const POPEN=new Set();
+const mpcLink=d=>`<a href="${(PRIOR&&PRIOR.object_url)||'https://minorplanetcenter.net/db_search/show_object?object_id='}${encodeURIComponent(d)}" target="_blank" rel="noopener" title="the object at the MPC">${esc(d)}</a>`;
+const pbadge=(k,txt,tip)=>`<span class="mflag" style="margin-left:0;background:${((PRIOR&&PRIOR.colors)||{})[k]||'#888'}${k=='match'?';color:#222':''}" title="${esc(tip||'')}">${esc(txt||k)}</span>`;
+const KTIP={identified:'the candidate’s positions fit this known orbit',linked:'one orbit fits both the candidate’s positions and this object’s MPC observations: same object (its MPC orbit is poor)','no fit':'shortlisted (poor known orbit, similar motion) but no orbit fits both the candidate and the MPC observations: a different object',unchecked:'shortlisted but not confirmed (the MPC observations could not be fetched): not flagged',near:'nearby in the sky, positions do not fit: a different object'};
+const ITIP={match:'tracklet from another station inside the predicted uncertainty ellipse, moving at the predicted rate',own:'from one of your stations',dataset:'same times as the dataset’s own (DECam/team) positions: the team’s submission'};
+async function loadPrior(){try{PRIOR=await api('/api/prior');PFLAGS=PRIOR.flags||{}}catch(e){$('#prnote').textContent='Error: '+e.message;return}renderPrior();pollPrior()}
+function priorFiles(){const P=PRIOR,K=P.files.known,I=P.files.itf,fd=s=>esc((s||'').slice(0,16).replace('T',' '));
+ return `<span><b>Known orbits:</b> ${K?`${(K.n_orbits||0).toLocaleString()} from ${esc((K.path||'').split(/[\\/]/).pop())}${K.mtime?' ('+fd(K.mtime)+' UTC)':''}`:'not downloaded yet (MPC Distant.txt: TNOs, Centaurs, SDOs)'}</span>
+ <span><b>ITF:</b> ${I?`${(I.n_lines||0).toLocaleString()} lines, ${(I.n_tracklets||0).toLocaleString()} tracklets, ${(I.n_kept||0).toLocaleString()} moving ≤ ${I.max_rate}″/h kept · file ${fd((I.source_info||{}).mtime)} UTC`:'not downloaded yet (itf.txt.gz, a few hundred MB)'}</span>
+ <span title="tracklets from these stations are listed but do not flag a candidate (configured stations, stations in the log and in your imported astrometry)"><b>Your stations:</b> ${P.own.length?P.own.map(esc).join(', '):'none'}</span>`}
+function priorSummary(r){const g=r.flags||{},k=r.known.find(x=>x.kind=='identified'||x.kind=='linked'),R=r.runs||{},u=r.known.find(x=>x.kind=='unchecked');
+ const kn=k?`${pbadge(k.kind,k.kind,KTIP[k.kind])} ${mpcLink(k.desig)} <span class="small mut">${k.kind=='linked'?`joint orbit fit: candidate ${f(k.link_rms,2)}″ rms with ${k.n_mpc_obs} MPC observations`:`rms ${f(k.rms,k.rms<100?1:0)}″`} · U=${esc(k.U||'?')} · ${k.nobs} obs, ${k.nopp} opp., ${esc(k.arc||'')}</span>`:
+  u?`${pbadge('unchecked','unconfirmed',KTIP.unchecked)} ${mpcLink(u.desig)} <span class="small mut">${esc(u.link_note||'')}</span>`:
+  (R.known?`<span class="small mut">none · nearest ${esc(R.known.nearest||'?')} at ${f(R.known.nearest_deg,1)}°</span>`:'<span class="small mut">not searched</span>');
+ const oth=r.itf.filter(x=>x.kind=='match'),b=oth.find(x=>x.verified)||oth[0];
+ const it=oth.length?`${pbadge(g.n_ver?'verified':'match',g.n_ver?`${g.n_ver} fit`:'unconfirmed',g.n_ver?'tracklets confirmed by refitting the orbit with them':'near the prediction, not confirmed by a refit')} ${oth.length} tracklet${oth.length==1?'':'s'}<div class="small">best: ${esc(b.trksub)} · ${esc(b.stn)} · ${esc(b.date.slice(0,10))}</div>`:(R.itf?'<span class="small mut">none</span>':'<span class="small mut">not searched</span>');
+ return {kn,it}}
+function boxIds(){return ($('#prcand').value||'').split(/[\s,;]+/).filter(Boolean).map(c=>c.toUpperCase())}
+function renderPrior(){const P=PRIOR;if(!P)return;$('#prfiles').innerHTML=priorFiles();
+ const has=r=>r.known.some(x=>x.kind=='identified'||x.kind=='linked'||x.kind=='unchecked')||r.itf.length,all=$('#prall').checked,ids=RO?[]:boxIds();
+ const rows=P.rows.filter(r=>ids.length?ids.includes(r.cid.toUpperCase()):(all||has(r)||PFOCUS.has(r.cid))),nS=P.rows.filter(r=>r.runs&&(r.runs.known||r.runs.itf)).length,nH=P.rows.filter(has).length;
+ $('#prnote').innerHTML=(ids.length?`<b>Showing ${esc(ids.join(', '))} only</b> (empty the box to see all) · `:'')+(P.last?`${nS} candidates searched · ${nH} with a match · last search ${esc(P.last.replace('T',' ').slice(0,16))} UTC`:'Not searched yet.'+(RO?'':' Press <b>Search the MPC</b>: the first run downloads the files (the ITF is large) and may take several minutes.'));
+ $('#prtbl thead').innerHTML='<tr>'+['Candidate','Known MPC object','ITF · other stations','ITF · yours / team','Discovery credit','Searchable','Searched (UTC)',''].map(h=>`<th>${h}</th>`).join('')+'</tr>';
+ let h='';for(const r of rows){const c=COLORS[r.status]||'#888',S=priorSummary(r),R=r.runs||{},I=R.itf||{};
+  const own=r.itf.filter(x=>x.kind=='own').length,team=r.itf.filter(x=>x.kind=='dataset').length;
+  const sp=I.searchable?`${esc(I.searchable[0].slice(0,4))}–${esc(I.searchable[1].slice(0,4))}${I.searchable_frac<0.999?` <span class="small mut">(${Math.round(100*I.searchable_frac)}%)</span>`:''}`:(I.timeout?`<span class="warn small" title="stopped after the time limit">timed out</span>`:I.too_uncertain?`<span class="warn small" title="the predicted 1σ exceeds ${f((I.max_sigma||300)/60,1)}′ at every ITF epoch">too uncertain</span>`:'');
+  h+=`<tr style="background:${tint(c,.10)};box-shadow:inset 4px 0 0 ${c}${PFOCUS.has(r.cid)?';outline:2px solid var(--acc)':''}"><td style="white-space:nowrap"><a style="cursor:pointer" onclick="openCand('${esc(r.cid)}')"><b>${esc(r.cid)}</b></a>${r.priority?' ★':''} ${pill(r.status)}${r.designation?`<div class="small mut">${esc(r.designation)}</div>`:''}</td>
+  <td style="white-space:normal;min-width:220px">${S.kn}</td><td style="min-width:150px">${S.it}</td><td class="small">${own||team?`${own?own+' yours':''}${own&&team?' · ':''}${team?team+' team':''}`:''}</td><td style="white-space:normal;min-width:120px">${creditCell(r)}</td>
+  <td title="years in which the predicted position was known well enough to search the ITF (1σ ≤ ${f((I.max_sigma||300)/60,1)}′)">${sp}</td><td class="small">${esc(((R.itf||R.known||{}).at||'').replace('T',' ').slice(0,16))}</td>
+  <td style="white-space:nowrap">${r.known.length||r.itf.length?`<button class="ghost small" style="padding:0 6px" onclick="togglePr('${esc(r.cid)}')" title="all matches">${POPEN.has(r.cid)?'▾':'▸'}</button>`:''}<button class="ghost small rw" style="padding:0 6px;margin-left:3px" onclick="runPrior('${esc(r.cid)}')" title="search the MPC again for ${esc(r.cid)} only">↻</button></td></tr>`;
+  if(POPEN.has(r.cid))h+=`<tr><td></td><td colspan="7">${priorDetails(r)}</td></tr>`}
+ $('#prtbl tbody').innerHTML=h||`<tr><td colspan="8" class="empty">${P.last?'No candidate has a known-object or ITF match. Tick “show candidates without matches” to see them all.':'Nothing searched yet.'}</td></tr>`}
+const CRTIP={taken:'an opposition before yours has two nights of ITF tracklets: it is the discovery opposition, and the first submitter there gets the credit',
+ 'at risk':'two nights at an earlier opposition but not all confirmed, or an ITF tracklet before yours at your own opposition',yours:'the earliest two-night opposition is from your own stations',ok:'no earlier opposition with two nights of ITF tracklets'};
+function creditCell(r){const c=r.credit;if(!c)return '';const C=(PRIOR&&PRIOR.colors)||{};
+ return `<span class="mflag" style="margin-left:0;background:${C['credit '+c.state]||'#888'}" title="${esc(CRTIP[c.state]||'')}">${esc(c.state=='taken'?'likely taken':c.state)}</span>${c.state!='ok'?`<div class="small">${esc(c.note)}</div>`:''}`}
+function togglePr(c){POPEN.has(c)?POPEN.delete(c):POPEN.add(c);renderPrior()}
+function priorDetails(r){let h='';
+ if(r.known.length)h+=`<table class="small prd"><tr><th>Known object</th><th>Result</th><th class="num">rms″</th><th class="num">Offset RA*/Dec″</th><th class="num" title="rms after removing a constant offset and a linear drift: small = same motion (parallax loop), the known orbit may just be poor">Shape rms″</th><th class="num" title="Southworth–Hawkins orbital similarity (relative q)">D</th><th>U</th><th>Obs / opp / arc</th><th title="years between the candidate’s positions and the known object’s observed arc (0 = inside it, where the known orbit is reliable)">Gap yr</th><th>Last obs</th><th class="num">a / e / i</th><th class="num">H</th><th>Joint fit with the MPC observations</th></tr>`+
+  r.known.map(k=>`<tr><td>${mpcLink(k.desig)}</td><td>${pbadge(k.kind,k.kind,KTIP[k.kind])}</td><td class="num">${f(k.rms,k.rms<100?1:0)}</td><td class="num">${f(k.off_ra,0)} / ${f(k.off_dec,0)}</td><td class="num">${f(k.rms_dm,1)}</td><td class="num">${k.dsh==null?'–':f(k.dsh,3)}</td><td>${esc(k.U||'')}</td><td>${k.nobs} / ${k.nopp} / ${esc(k.arc||'')}</td><td class="num">${k.gap_yr==null?'–':f(k.gap_yr,1)}</td><td>${esc(k.last_obs||'')}</td><td class="num">${f(k.a,1)} / ${f(k.e,2)} / ${f(k.i,1)}°</td><td class="num">${f(k.H,1)}</td><td style="white-space:normal;min-width:200px">${esc(k.link_note||'')}</td></tr>`).join('')+'</table>';
+ if(r.credit&&r.credit.oppositions.length)h+=`<table class="small prd" style="margin-top:6px"><tr><th title="opposition of the apparition">Opposition</th><th class="num">ITF tracklets</th><th class="num" title="groups more than 12 h apart (all / confirmed)">Nights (all / confirmed)</th><th>Stations</th><th>First</th><th></th></tr>`+
+  r.credit.oppositions.map(o=>`<tr><td>${esc(o.opposition)}</td><td class="num">${o.n}</td><td class="num${o.confirmed_nights>=2?' warn':''}">${o.nights} / ${o.confirmed_nights}</td><td>${esc(o.stations.join(', '))}</td><td>${esc(o.first)} ${esc(o.first_stn)}</td><td class="small mut">${o.current?'your opposition':''}</td></tr>`).join('')+'</table>';
+ if(r.itf.length)h+=`<table class="small prd" style="margin-top:6px"><tr><th>Date (UT)</th><th>Stn</th><th>trkSub</th><th>Kind</th><th class="num">N</th><th class="num">Span</th><th class="num">Mag</th><th class="num" title="tracklet minus prediction, east/north">Offset″</th><th class="num" title="Mahalanobis distance in the predicted uncertainty ellipse">σ</th><th class="num">1σ″</th><th class="num">Rate ″/h (pred.)</th><th class="num" title="tracklet magnitude converted roughly to V, minus predicted V">ΔV</th><th>Refit check</th></tr>`+
+  r.itf.map(x=>`<tr><td style="white-space:nowrap">${esc(x.date)}</td><td>${esc(x.stn)}</td><td>${esc(x.trksub)}</td><td>${pbadge(x.kind=='match'&&x.verified?'verified':x.kind,x.kind=='match'?(x.verified?'fits':x.verified===0?'no fit':'match'):x.kind=='dataset'?'team':x.kind,ITIP[x.kind])}</td>
+  <td class="num">${x.n}</td><td class="num">${x.n>1?f(x.span_h*60,0)+' min':'–'}</td><td class="num">${x.mag==null?'–':f(x.mag,1)+esc(x.band||'')}</td><td class="num">${f(x.off_e,1)} / ${f(x.off_n,1)}</td><td class="num">${f(Math.sqrt(x.d2),1)}</td><td class="num">${sg(x.smaj)}</td>
+  <td class="num">${x.rate==null?'–':f(x.rate,2)} (${f(x.pred_rate,2)})</td><td class="num${x.dmag!=null&&Math.abs(x.dmag)>1.5?' warn':''}">${x.dmag==null?'–':sgn(x.dmag)}</td><td style="white-space:normal;min-width:180px">${esc(x.verify_note||'')}</td></tr>
+  <tr><td colspan="13"><pre class="small" style="margin:0 0 4px">${esc(x.lines||'')}</pre></td></tr>`).join('')+'</table>';
+ return h||'<span class="mut">no match</span>'}
+function priorSection(cid){const r=PRIOR&&PRIOR.rows.find(x=>x.cid==cid);
+ const btn=RO?'':` <button class="ghost rw" style="padding:0 8px" onclick="runPrior('${esc(cid)}')" title="known objects and the Isolated Tracklet File, for this candidate only (settings of the MPC search tab)">Search the MPC for ${esc(cid)}</button>`;
+ if(!r||!r.runs||(!r.runs.known&&!r.runs.itf))return `<div class="small mut" style="margin-top:4px">MPC search: not run yet.${btn}<div id="drjob"></div></div>`;
+ const S=priorSummary(r),o=r.itf.filter(x=>x.kind!='match').length;
+ return `<div class="small" style="margin-top:6px;padding:6px 8px;border:1px solid var(--line);border-radius:8px"><b>MPC search</b> <span class="mut">(${esc(((r.runs.itf||r.runs.known).at||'').slice(0,10))})</span>
+  <div>Known object: ${S.kn}</div><div>ITF, other stations: ${S.it}${o?` <span class="mut">· ${o} from your stations / the team</span>`:''}</div>
+  ${r.credit&&r.credit.state!='ok'?`<div>Discovery credit: ${creditCell(r)}</div>`:''}
+  ${r.known.length||r.itf.length?`<a style="cursor:pointer" onclick="POPEN.add('${esc(cid)}');closeDrawer();setView('prior')">all details ›</a>`:''}${btn}<div id="drjob" class="small mut"></div></div>`}
+function showJob(s){const el=$('#prjob'),dj=$('#drjob');if(dj)dj.innerHTML=s.running?`<span class="spin"></span>${esc(s.msg||'searching…')} <a style="cursor:pointer" onclick="cancelPrior()">cancel</a>`:'';if(!el)return;
+ if(s.running){const pc=s.total?Math.round(100*s.done/s.total):null;
+  el.innerHTML=`<div class="jobbox"><span class="spin"></span><b>Searching…</b> ${esc(s.msg||'')}${pc!=null?` <span class="mut">${pc}%</span>`:''}<div class="jobbar"><div style="width:${pc??3}%"></div></div><div class="small mut">You can keep using the program; started ${esc((s.started||'').slice(11,16))} UTC. <button class="ghost" id="prcancel" style="padding:0 8px;margin-left:6px" onclick="cancelPrior()" title="stop the search; results of the candidates already searched are kept">Cancel</button></div></div>`;
+  $('#prbtn').disabled=true}
+ else{$('#prbtn').disabled=false;
+  el.innerHTML=s.error?`<div class="jobbox warn">Search failed: ${esc(s.error)}</div>`:s.cancelled?`<div class="jobbox small">${esc(s.messages[0]||'Cancelled.')}</div>`:(s.messages&&s.messages.length?`<details class="jobbox small"><summary>Last search (${esc((s.finished||'').replace('T',' ').slice(0,16))} UTC): ${esc((s.messages.filter(m=>m.startsWith('Known objects')||m.startsWith('ITF (')).join(' · '))||s.messages[0])}</summary><pre class="small">${esc(s.messages.join('\n'))}</pre></details>`:'')}}
+async function pollPrior(){if(RO)return;let s;clearTimeout(PPOLL);
+ try{s=await api('/api/prior/status')}catch(e){if(PWAS){const el=$('#prjob');if(el&&!el.querySelector('.reconn'))el.insertAdjacentHTML('beforeend','<div class="small warn reconn">no answer from the program, retrying…</div>');PPOLL=setTimeout(pollPrior,3000)}return}
+ showJob(s);
+ if(s.running){PWAS=true;PPOLL=setTimeout(pollPrior,1200)}
+ else if(PWAS){PWAS=false;toast(s.error?'MPC search failed':s.cancelled?'MPC search cancelled':'MPC search finished',!!s.error);
+  try{PRIOR=await api('/api/prior');PFLAGS=PRIOR.flags||{}}catch(e){}if(VIEW=='prior')renderPrior();renderTable();if(PROM&&VIEW=='promising')renderPromising();
+  if(SEL&&$('#drawer').classList.contains('open'))openCand(SEL)}}
+async function runPrior(only){const k=$('#prknown').checked,i=$('#pritf').checked;if(!k&&!i){toast('Tick known objects and/or ITF',true);return}
+ LS.set('tt_prsig',$('#prsig').value);
+ const ids=only?[only]:$('#prcand').value.split(/[\s,;]+/).filter(Boolean),bad=ids.filter(c=>!INIT.candidates.some(x=>x.toUpperCase()==c.toUpperCase()));
+ if(bad.length){toast('Unknown candidate: '+bad.join(', '),true);return}
+ try{await api('/api/prior/run',{known:k,itf:i,download:$('#prdl').checked,resume:$('#prresume').checked&&!only,max_sigma:$('#prsig').value,cands:ids});
+  PFOCUS=new Set(ids.map(c=>INIT.candidates.find(x=>x.toUpperCase()==c.toUpperCase())));
+  PWAS=true;toast('Searching the MPC for '+(ids.length?ids.join(', '):'all candidates')+'…');pollPrior()}catch(e){toast(e.message,true)}}
+async function purgePrior(){const ids=boxIds(),what=ids.length?ids.join(', '):'ALL candidates';
+ if(!confirm(`Delete the stored MPC-search results of ${what}?`))return;
+ const files=!ids.length&&confirm('Also delete the downloaded files (Distant.txt, the ITF and its index)? They will be downloaded again by the next search.\n\nOK = delete them too, Cancel = keep them');
+ try{const r=await api('/api/prior/purge',{cands:ids,files});toast(r.messages[0]);await loadPrior()}catch(e){toast(e.message,true)}}
+async function cancelPrior(){const b=$('#prcancel');if(b){b.disabled=true;b.textContent='cancelling…'}try{await api('/api/prior/cancel',{})}catch(e){toast(e.message,true)}}
 async function setDesig(cid,d){try{await api('/api/setdesig',{cand:cid,designation:d});toast(cid+': designation '+d+' recorded');await loadMPC()}catch(e){toast(e.message,true)}}
 async function loadPromising(){$('#pnote').innerHTML='<span class="spin"></span>Ranking candidates for all stations…';
  const my=++SEQ.prom;let res;try{res=await api('/api/promising?'+new URLSearchParams({date:$('#date').value}))}catch(e){if(my===SEQ.prom){$('#pnote').textContent='Error: '+e.message;$('#ptbl tbody').innerHTML=''}return}
@@ -3254,15 +4787,15 @@ function renderPromising(){const N=PROM.days,sel=$('#station').value;
  // the ranking is across all stations; the per-night columns show the station selected at the top
  const rowsAll=PROM.rows.map(r=>{const p=r.per_site.find(x=>x.code==sel);
    return Object.assign({},r,p?{margin:p.margin,hours:p.tonight,hours_win:p.win,nights_win:p.nights,best_ut:p.best_ut,maxalt:p.maxalt,faint_here:p.faint}:{margin:null,hours:0,hours_win:0,nights_win:null,best_ut:'',maxalt:null,faint_here:true})});
- const rows=rowsAll.filter(passF);
+ const rows=rowsAll.filter(passF).filter(r=>!hiddenMPC(r.cid));
  $('#pnote').innerHTML=`Night of ${esc(PROM.date)}. Ranked across all stations by magnitude margin (station limit − V, up to 1.5 mag) and hours above the minimum altitude in darkness over the next ${N} nights (up to 3 h/night on average), half each, at each candidate's best station. Columns marked <b>${esc(sel)}</b> refer to the station selected at the top. ★ = priority.`;
  $('#ptbl thead').innerHTML='<tr>'+['#','★','ID','Status','Assigned','Promise','V','Best stn',`Δmag ${sel}`,`Hrs tonight ${sel}`,`Hrs next ${N} n ${sel}`,`Nights ≥1h ${sel}`,`Best UT ${sel}`,`Max alt ${sel}`,'1σ″','All stations (h tonight / next n)','Last activity'].map(h=>`<th>${esc(h)}</th>`).join('')+'</tr>';
  $('#ptbl tbody').innerHTML=rows.length?rows.map((r,i)=>{const c=COLORS[r.status]||'#888';return `<tr data-c="${esc(r.cid)}" style="cursor:pointer;background:${tint(c,.12)};box-shadow:inset 4px 0 0 ${c}">
- <td class="num">${i+1}</td><td class="star${r.priority?' on':''}">★</td><td><b>${esc(r.cid)}</b></td><td title="${esc(INIT.status_help[r.status]||'')}">${pill(r.status)}</td>
+ <td class="num">${i+1}</td><td class="star${r.priority?' on':''}">★</td><td style="white-space:nowrap"><b>${esc(r.cid)}</b>${mpcBadge(r.cid)}</td><td title="${esc(INIT.status_help[r.status]||'')}">${pill(r.status)}</td>
  <td>${r.assigned.map(a=>`<span class="asg">${esc(a)}</span>`).join('')}</td><td class="num"><b>${f(r.promise,0)}</b></td><td class="num">${f(r.V)}</td><td>${esc(r.site)}</td><td class="num${r.faint_here?' mut':''}" title="${r.faint_here?'fainter than the limit of '+esc(sel):''}">${sgn(r.margin)}</td>
  <td class="num">${f(r.hours)}</td><td class="num">${f(r.hours_win,0)}</td><td class="num">${r.nights_win??'–'}</td><td>${esc(r.best_ut||'–')}</td><td class="num">${r.maxalt!=null?f(r.maxalt,0)+'°':'–'}</td><td class="num">${sg(r.smaj)}</td>
  <td class="small">${r.per_site.map(p=>`${p.code==sel?'<b>':''}${esc(p.code)}: ${f(p.tonight)}/${f(p.win,0)}${p.code==sel?'</b>':''}${p.faint?' <span class="mut">(faint)</span>':''}`).join(' · ')}</td><td>${esc(r.last||'')}</td></tr>`}).join(''):`<tr><td colspan="17" class="empty">${rowsAll.length?'No candidate passes the sliders.':'No candidate is bright enough and observable from the configured stations.'}</td></tr>`;
- if(rowsAll.length>rows.length)$('#pnote').innerHTML+=` <b>${rowsAll.length-rows.length} hidden by the sliders.</b>`;
+ if(rowsAll.length>rows.length)$('#pnote').innerHTML+=` <b>${rowsAll.length-rows.length} hidden by the sliders${$('#hidempc').checked?' or as MPC matches':''}.</b>`;
  document.querySelectorAll('#ptbl tbody tr[data-c]').forEach(tr=>tr.onclick=()=>openCand(tr.dataset.c))}
 async function loadSky(){$('#sky').innerHTML='<span class="spin"></span>Drawing…';
  const my=++SEQ.sky;try{const r=await api('/api/skymap?'+new URLSearchParams({site:$('#station').value,date:$('#date').value}));if(my!==SEQ.sky)return;
@@ -3281,12 +4814,21 @@ const COLS=[
  ['#',null],['★','priority'],['ID','cid'],['Status','status_rank'],['Assigned','asg'],['V','V','num'],['Δmag','margin','num'],['Hrs tonight','hours','num'],['Best UT','best_ut'],
  ['Max alt','maxalt','num'],['Window UT','win_ut'],['Hrs next Nn','hours_win','num'],['RA','ra_deg'],['Dec','dec_deg'],
  ['1σ″','smaj','num'],['Moon°','moon_sep','num'],['Score','score','num'],['Promise','promise','num'],['Notes',null]];
+function hiddenMPC(cid){const g=PFLAGS[cid];return $('#hidempc').checked&&!!g&&(g.known=='identified'||g.known=='linked'||g.itf=='verified')}
+function mpcBadge(cid){const g=PFLAGS[cid];if(!g)return'';let h='';const C=(PRIOR&&PRIOR.colors)||{};
+ if(g.known=='identified')h+=`<span class="mflag" style="background:${C.identified||'#dc2626'}" title="Its positions fit the orbit of the known object ${esc(g.desig)} (rms ${f(g.known_rms,1)}″): already designated at the MPC">= ${esc(g.desig)}</span>`;
+ else if(g.known=='linked')h+=`<span class="mflag" style="background:${C.linked||'#dc2626'}" title="One orbit fits both its positions and the MPC observations of ${esc(g.desig)} (candidate residuals ${f(g.known_rms,2)}″ rms): already designated at the MPC, with a poor orbit">= ${esc(g.desig)}</span>`;
+ if(g.credit=='taken'||g.credit=='at risk')h+=`<span class="mflag" style="background:${C['credit '+g.credit]||'#be123c'}" title="Discovery credit ${g.credit=='taken'?'likely already taken':'at risk'}: ${esc(g.credit_note||'')}">credit ${g.credit=='taken'?'✗':'?'}</span>`;
+ if(g.itf=='verified')h+=`<span class="mflag" style="background:${C.verified||'#b45309'}" title="${g.n_ver} tracklet${g.n_ver==1?'':'s'} in the Isolated Tracklet File from other stations fit the orbit">ITF ✓${g.n_ver}</span>`;
+ else if(g.itf=='match')h+=`<span class="mflag" style="background:${C.match||'#eab308'};color:#222" title="${g.n_itf} tracklet${g.n_itf==1?'':'s'} in the Isolated Tracklet File from other stations near the predicted position (not confirmed by a refit)">ITF ?${g.n_itf}</span>`;
+ return h}
 function renderTable(){
  if(!PLAN)return;const rank=$('#rank').value,all=$('#showall').checked,q=$('#filter').value.toLowerCase();
  const here=$('#station').value;
  let rows=PLAN.rows.filter(r=>!r.error);rows.forEach(r=>{r.status_rank=INIT.statuses.indexOf(r.status);r.asg=(r.assigned||[]).join(',')});
  if($('#onlypri').checked)rows=rows.filter(r=>r.priority);
  if($('#onlymine').checked)rows=rows.filter(r=>(r.assigned||[]).includes(here));
+ const nMpc=rows.filter(r=>hiddenMPC(r.cid)).length;rows=rows.filter(r=>!hiddenMPC(r.cid));
  if(!all)rows=rows.filter(r=>r.observable&&!r.faint);
  const nPre=rows.length;rows=rows.filter(passF);const nSl=nPre-rows.length;
  if(statusFilter!='all')rows=rows.filter(r=>r.status==statusFilter);
@@ -3300,15 +4842,15 @@ function renderTable(){
  if(!rows.length){$('#tbl tbody').innerHTML=`<tr><td colspan="${COLS.length}" class="empty">No candidate matches. Try “include too faint / not observable”, a fainter limit or a lower minimum altitude.</td></tr>`}
  else $('#tbl tbody').innerHTML=rows.map((r,i)=>{const c=COLORS[r.status]||'#888';const dim=ok(r)?'opacity:.55;':'';
   return `<tr data-c="${esc(r.cid)}" class="${r.cid==SEL?'sel':''}" style="${dim}background:${tint(c,.12)};box-shadow:inset 4px 0 0 ${c}">
-  <td class="num">${i+1}</td><td class="star${r.priority?' on':''}" data-star="${esc(r.cid)}" title="${RO?(r.priority?'priority target':''):'toggle priority'}">★</td><td><b>${esc(r.cid)}</b></td><td title="${esc(INIT.status_help[r.status]||'')}">${pill(r.status)}</td>
+  <td class="num">${i+1}</td><td class="star${r.priority?' on':''}" data-star="${esc(r.cid)}" title="${RO?(r.priority?'priority target':''):'toggle priority'}">★</td><td style="white-space:nowrap"><b>${esc(r.cid)}</b>${mpcBadge(r.cid)}</td><td title="${esc(INIT.status_help[r.status]||'')}">${pill(r.status)}</td>
   <td>${(r.assigned||[]).map(a=>`<span class="asg${a==here?' here':''}">${esc(a)}</span>`).join('')}</td><td class="num">${f(r.V)}</td><td class="num">${sgn(r.margin)}</td>
   <td class="num">${f(r.hours)}</td><td>${r.observable?esc(r.best_ut):'–'}</td><td class="num">${r.observable?f(r.maxalt,0)+'°':'–'}</td><td>${esc(r.win_ut)}</td>
   <td class="num" title="${r.nights_win??0} nights with ≥1 h">${f(r.hours_win,0)}</td><td>${esc(r.ra)}</td><td>${esc(r.dec)}</td><td class="num">${sg(r.smaj)}</td>
   <td class="num">${f(r.moon_sep,0)}</td><td class="num">${f(r.score,0)}</td><td class="num">${f(r.promise,0)}</td>
-  <td class="notes">${(r.observable?[]:['not observable']).concat(r.tags.filter(t=>t!='★ priority'&&t!='not yet recovered'&&!t.startsWith('assigned to '+here))).map(t=>`<span class="tag">${esc(t)}</span>`).join('')}</td></tr>`}).join('');
+  <td class="notes">${(r.observable?[]:['not observable']).concat(r.tags.filter(t=>t!='★ priority'&&t!='not yet recovered'&&!t.startsWith('assigned to '+here)&&!t.startsWith('MPC '))).map(t=>`<span class="tag">${esc(t)}</span>`).join('')}</td></tr>`}).join('');
  document.querySelectorAll('#tbl tbody tr[data-c]').forEach(tr=>tr.onclick=()=>openCand(tr.dataset.c));
  if(!RO)document.querySelectorAll('#tbl td[data-star]').forEach(td=>td.onclick=e=>{e.stopPropagation();togglePriority(td.dataset.star,!td.classList.contains('on'))});
- $('#count').textContent=`${rows.length} shown · ${PLAN.counts.faint} too faint · ${PLAN.counts.unobservable} not observable`+(nSl?` · ${nSl} hidden by sliders`:'')}
+ $('#count').textContent=`${rows.length} shown · ${PLAN.counts.faint} too faint · ${PLAN.counts.unobservable} not observable`+(nSl?` · ${nSl} hidden by sliders`:'')+(nMpc?` · ${nMpc} MPC match${nMpc==1?'':'es'} hidden`:'')}
 async function loadProgress(){
  const P=await api('/api/progress');const tot=P.total||1;
  $('#bar').innerHTML=INIT.statuses.map(s=>P.counts[s]?`<div title="${s}: ${P.counts[s]}" style="width:${100*P.counts[s]/tot}%;background:${COLORS[s]}"></div>`:'').join('');
@@ -3481,13 +5023,14 @@ async function openCand(cid){
   ORB={o:d.orbit,cid,status:d.status,date:ds,mjd:Date.UTC(yy,mm-1,dd)/86400000+40587+1.25}}const row=PLAN&&PLAN.rows.find(r=>r.cid==cid)||{};
  const st=$('#station').value,night=(d.night&&d.night.date)||$('#date').value;
  const stns=INIT.stations.map(s=>s.code);
- let h=`<h2>${esc(cid)} ${pill(d.status)}</h2><div class="small mut">${esc(INIT.status_help[d.status]||'')}${d.nights.length?' ('+d.nights.map(esc).join(', ')+')':''}</div>
+ let h=`<h2>${esc(cid)} ${pill(d.status)}${mpcBadge(cid)}</h2><div class="small mut">${esc(INIT.status_help[d.status]||'')}${d.nights.length?' ('+d.nights.map(esc).join(', ')+')':''}</div>
  <div class="btnrow">${RO?`${d.priority_flag?'<span class="pill" style="background:#f5b301">★ priority target</span>':''}<span class="small mut">Assigned to:</span> ${d.assigned.length?d.assigned.map(a=>`<span class="asg">${esc(a)}</span>`).join(''):'<span class="small mut">none</span>'}`:`<button class="${d.priority_flag?'pri':'ghost'}" onclick="togglePriority('${esc(cid)}',${!d.priority_flag})">${d.priority_flag?'★ Priority target':'☆ Flag as priority'}</button>
  <span class="small mut">Assign to:</span>${stns.map(c=>`<label class="chk"><input type="checkbox" ${d.assigned.includes(c)?'checked':''} onchange="setAssign('${esc(cid)}','${esc(c)}',this.checked)">${esc(c)}</label>`).join('')}
  ${d.assigned.filter(a=>!stns.includes(a)).map(a=>`<span class="asg">${esc(a)}</span>`).join('')}`}</div><div class="small mut">${d.designation?esc(d.designation)+' · ':''}H=${f(d.H,2)} · D≈${f(d.d_low,0)}–${f(d.d_high,0)} km · ${d.n_obs} obs (${d.n_net} network)${d.evidence?' · '+esc(d.evidence):''}</div>
  <div class="kv"><div>V tonight<b>${f(row.V)}</b></div><div>Margin vs ${esc(st)}<b>${sgn(row.margin)}</b></div><div>Hours tonight<b>${f(row.hours)}</b></div>
  <div>Best (UT)<b>${row.observable?esc(row.best_ut)+' · '+f(row.maxalt,0)+'°':'–'}</b></div><div>1σ ellipse<b>${sg(row.smaj)}″ × ${sg(row.smin)}″ @${f(row.unc_pa,0)}°</b></div><div>Motion<b>${f(row.rate,2)}″/h @${f(row.rate_pa,0)}°</b></div>
  <div>Orbit rms<b>${f(o.rms,3)}″ (${o.n_used??'–'}/${o.n_total??'–'})</b></div><div>Arc<b>${f(o.arc_yr,2)} yr</b></div><div>a / e / i<b>${f(o.a,1)} / ${f(o.e,3)} / ${f(o.i,1)}°</b></div></div>
+ ${priorSection(cid)}
  ${chartSVG(d.chart)}
  <h4>Orbit</h4><div id="orbbox"></div>
  <div class="rw"><h4>Log an observation</h4><form class="log" onsubmit="submitLog(event)"><input type="hidden" name="cand" value="${esc(cid)}">
@@ -3579,6 +5122,38 @@ def serve(db, host="127.0.0.1", port=8765, open_browser=False, window_days=30):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     cache = {}
     compute_lock = threading.Lock()
+    job = dict(running=False, msg="", done=None, total=None, started=None, finished=None, messages=[], error=None, cancelled=False)
+    job_cancel = threading.Event()
+
+    def start_prior_job(data):
+        if job["running"]:
+            raise ValueError("an MPC search is already running")
+        cids = [db.resolve_id(c) for c in (data.get("cands") or [])]
+        cids = [c for c in cids if c] or None
+
+        def prog(msg, done=None, total=None):
+            job.update(msg=msg, done=done, total=total)
+
+        opts = {}
+        if _f(data.get("max_sigma")):
+            opts["max_sigma"] = _f(data["max_sigma"]) * 60.0          # arcmin -> arcsec
+
+        def run():
+            try:
+                job["messages"] = prior_search(db, known=bool(data.get("known", True)), itf=bool(data.get("itf", True)),
+                                               download=bool(data.get("download")), cids=cids, progress=prog, opts=opts,
+                                               cancel=job_cancel, resume=bool(data.get("resume")))
+            except SearchAbort:
+                job.update(cancelled=True, messages=["Cancelled. The results of the candidates already searched are kept; "
+                                                     "tick “skip candidates already searched” to continue from there."])
+            except Exception as ex:          # reported to the interface
+                job["error"] = f"{type(ex).__name__}: {ex}"
+            finally:
+                job.update(running=False, finished=utc_iso_now(), msg="")
+        job_cancel.clear()
+        job.update(running=True, msg="starting", done=None, total=None, started=utc_iso_now(), finished=None, messages=[],
+                   error=None, cancelled=False)
+        threading.Thread(target=run, daemon=True).start()
 
     def ver_orbits():
         r = db.q("SELECT (SELECT max(fitted_at) FROM orbits),(SELECT count(*) FROM orbits),"
@@ -3682,6 +5257,10 @@ def serve(db, host="127.0.0.1", port=8765, open_browser=False, window_days=30):
                     return self._json(dict(svg=sky_payload(site, rows, meta, candidate_status(db))))
                 if u.path == "/api/wamo":
                     return self._json(wamo_payload(db))
+                if u.path == "/api/prior":
+                    return self._json(prior_payload(db))
+                if u.path == "/api/prior/status":
+                    return self._json(job)
                 if u.path == "/api/progress":
                     return self._json(progress_api(db))
                 if u.path == "/api/cand":
@@ -3777,6 +5356,19 @@ def serve(db, host="127.0.0.1", port=8765, open_browser=False, window_days=30):
                     cids = [db.resolve_id(c) for c in (data.get("cands") or [])] or None
                     r = wamo_check(db, [c for c in cids if c] if cids else None, include_published=bool(data.get("all")))
                     return self._json(r, 502 if r.get("error") else 200)
+                if self.path == "/api/prior/run":
+                    start_prior_job(data)
+                    return self._json(dict(ok=True))
+                if self.path == "/api/prior/purge":
+                    if job["running"]:
+                        raise ValueError("cancel the running search first")
+                    cids = [c for c in (db.resolve_id(x) for x in (data.get("cands") or [])) if c] or None
+                    return self._json(dict(ok=True, messages=prior_purge(db, cids, files=bool(data.get("files")))))
+                if self.path == "/api/prior/cancel":
+                    if job["running"]:
+                        job_cancel.set()
+                        job["msg"] = "cancelling…"
+                    return self._json(dict(ok=True))
                 if self.path == "/api/setdesig":
                     cid = db.resolve_id(data.get("cand", ""))
                     if not cid:
@@ -4208,8 +5800,8 @@ def cmd_cand(args):
             rows.append([cid, "★" if s["priority"] else "", ", ".join(s["assigned"]), fmt(c["H"], "{:.2f}"),
                          fmt(o["arc_days"] / 365.25 if o else c["arc_years"], "{:.2f}"),
                          o["n_total"] if o else "-", fmt(o["rms"] if o else None, "{:.2f}"), s["status"],
-                         len(s["nights"]), ", ".join(sorted(s["stations"])), c["designation"] or ""])
-        print_table(["ID", "★", "Assigned", "H", "Arc yr", "Nobs", "rms\"", "Status", "Nights", "Observed by", "Designation"], rows)
+                         len(s["nights"]), ", ".join(sorted(s["stations"])), c["designation"] or "", s.get("mpc") or ""])
+        print_table(["ID", "★", "Assigned", "H", "Arc yr", "Nobs", "rms\"", "Status", "Nights", "Observed by", "Designation", "MPC search"], rows)
     elif args.action == "show":
         cid = db.resolve_id(args.id)
         if not cid:
@@ -4299,6 +5891,100 @@ def cmd_wamo(args):
             print(f"{cid}: the MPC uses designation {d}" + (f" (recorded: {cur})" if cur else "") + " - add --set-designations to record it")
     db.commit()
     print(f"Web form for manual checks: {WAMO_WEB}")
+
+
+def cmd_mpcsearch(args):
+    db = open_db(args)
+    cids = None
+    if args.ids:
+        cids = []
+        for i in args.ids:
+            c = db.resolve_id(i)
+            if not c:
+                raise SystemExit(f"unknown candidate {i}")
+            cids.append(c)
+    if args.own is not None:
+        db.set_meta("own_stations", ",".join(x.strip().upper() for x in args.own.split(",") if x.strip()))
+        db.commit()
+    if args.purge or args.purge_files:
+        for m in prior_purge(db, cids, files=args.purge_files):
+            print(m)
+        return
+    if not args.show:
+        opts = dict(id_tol=args.id_tol, max_rate=args.max_rate, verify=args.verify, max_sigma=args.max_sigma * 60.0,
+                    cand_timeout=args.timeout, link=not args.no_link)
+        state = dict(t=0.0, inline=False)
+
+        def prog(msg, done=None, total=None):
+            if time.time() - state["t"] < 0.4 and not msg.endswith("done"):
+                return
+            state["t"] = time.time()
+            txt = msg + (f" ({done}/{total})" if done is not None and total else "")
+            if sys.stdout.isatty():
+                sys.stdout.write("\r" + txt[:100].ljust(100))
+                sys.stdout.flush()
+                state["inline"] = True
+            elif msg.endswith("done"):
+                print(txt)
+        msgs = []
+        try:
+            msgs = prior_search(db, known=not args.itf_only, itf=not args.known_only, download=args.download,
+                                distant_src=args.distant, itf_src=args.itf, cids=cids, opts=opts, progress=prog,
+                                verify=args.verify > 0, resume=args.resume)
+        except KeyboardInterrupt:
+            msgs = ["Interrupted. The results of the candidates already searched are kept: "
+                    "add --resume to continue with the others."]
+        finally:
+            if state["inline"]:
+                sys.stdout.write("\r" + " " * 100 + "\r")
+        for m in msgs:
+            print(m)
+    pay = prior_payload(db)
+    rows = []
+    for r in pay["rows"]:
+        if cids and r["cid"] not in cids:
+            continue
+        f = r["flags"] or {}
+        if not args.all and not (f.get("known") or f.get("n_itf") or f.get("n_own") or f.get("n_dataset")):
+            continue
+        k = next((x for x in r["known"] if x["kind"] in ("identified", "linked")), None)
+        best = next((x for x in r["itf"] if x["kind"] == "match"), None)
+        rows.append([r["cid"], r["status"],
+                     (f"{k['kind']} {k['desig']} ({k['rms']:.1f}\")" if k["kind"] == "identified"
+                      else f"linked {k['desig']} (joint {k['link_rms']:.2f}\")") if k else "-",
+                     f"{f.get('n_itf', 0)} ({f.get('n_ver', 0)} fit)" if f.get("n_itf") else "-",
+                     f"{best['trksub']} {best['stn']} {best['date'][:10]}" if best else "",
+                     f"{f.get('n_own', 0)}/{f.get('n_dataset', 0)}" if (f.get("n_own") or f.get("n_dataset")) else "",
+                     (r["credit"] or {}).get("state", "") if (r["credit"] or {}).get("state") not in (None, "ok") else "",
+                     ((r["runs"].get("itf") or {}).get("searchable") or ["", ""])[0][:4] + "–" +
+                     ((r["runs"].get("itf") or {}).get("searchable") or ["", ""])[1][:4] if (r["runs"].get("itf") or {}).get("searchable")
+                     else "timed out" if (r["runs"].get("itf") or {}).get("timeout")
+                     else "too uncertain" if (r["runs"].get("itf") or {}).get("too_uncertain") else "",
+                     ((r["runs"].get("known") or r["runs"].get("itf") or {}).get("at") or "")[:10]])
+    if rows:
+        print_table(["Cand", "Status", "Known object", "ITF other", "Best ITF tracklet", "ITF own/team", "Disc. credit", "Searchable", "Searched"], rows)
+    elif pay["last"]:
+        print("No candidate has a match" + ("" if args.all else " (use --all to list every candidate)"))
+    else:
+        print("Nothing searched yet.")
+    if args.details:
+        for r in pay["rows"]:
+            if (cids and r["cid"] not in cids) or not (r["itf"] or [x for x in r["known"] if x["kind"] != "near"]):
+                continue
+            print(f"\n{r['cid']}")
+            for x in r["known"]:
+                print(f"  known {x['kind']:10s} {x['desig']:14s} rms {x['rms']:9.1f}\"  offset {x['off_ra']:+.0f}\" {x['off_dec']:+.0f}\"  "
+                      f"U={x['U'] or '?'} {x['nobs']} obs {x['nopp']} opp {x['arc']}  {MPC_OBJECT_URL}{urllib.parse.quote(x['desig'])}"
+                      + (f"\n        joint fit: {x['link_note']}" if x.get("link_note") else ""))
+            if r["credit"] and r["credit"]["state"] != "ok":
+                print(f"  discovery credit: {r['credit']['state']} - {r['credit']['note']}")
+            for x in r["itf"]:
+                print(f"  ITF {x['kind']:8s} {x['trksub']:8s} {x['stn']} {x['date']}  {x['n']} obs  offset {x['off_e']:+.1f}\" {x['off_n']:+.1f}\" "
+                      f"({math.sqrt(x['d2']):.1f} sigma, 1sigma {x['smaj']:.1f}\")  rate {fmt(x['rate'], '{:.2f}')}/{x['pred_rate']:.2f}\"/h"
+                      + (f"  {x['verify_note']}" if x.get("verify_note") else ""))
+                for l in (x["lines"] or "").splitlines():
+                    print("      " + l)
+    db.commit()
 
 
 def cmd_priority(args):
@@ -4444,6 +6130,15 @@ def cmd_selftest(args):
     f = fit_orbit(os_, g[1], g[2])
     check("orbit fit from ranging start", f.rms < 0.2 and len(f.rejected) >= 1,
           f"rms {f.rms:.3f}\" rejected {len(f.rejected)} in {time.time() - t0:.2f}s")
+    lines = [mpc80_line(dict(mjd_utc=mj[i], ra=r["ra"], dec=r["dec"], mag=22.1, band="w", stn="F51"), "P10abc")
+             for i, r in zip(range(5), rows[:5])] + ["     K7801    C2017 09 01.25000 12 31.055   -05 13.69          22.0 w      703"]
+    P_ = itf_parse_lines(lines)
+    slow = parse_mpc80("\n".join(lines))
+    o_ = np.argsort(P_["idx"])
+    dpos = max(angsep_arcsec(P_["ra"][o_][k], P_["dec"][o_][k], slow[k]["ra"], slow[k]["dec"]) for k in range(len(slow)))
+    dtm = max(abs(P_["t"][o_][k] - slow[k]["mjd_utc"]) * 86400 for k in range(len(slow)))
+    check("fast MPC80 reader (ITF)", len(P_["t"]) == len(slow) == 6 and dpos < 0.01 and dtm < 0.01, f"{dpos:.4f}\" {dtm:.4f}s")
+    check("packed epoch", abs(unpack_epoch("K26B7") - iso_to_mjd("2026-11-07")) < 1e-9)
     print("ALL OK" if ok else "SOME CHECKS FAILED")
     return 0 if ok else 1
 
@@ -4603,6 +6298,34 @@ def build_parser():
     s.add_argument("--set-designations", action="store_true", help="record the designation the MPC uses for each candidate")
     s.set_defaults(func=cmd_wamo)
 
+    s = sub.add_parser("mpcsearch", help="look for the candidates among known MPC objects and in the Isolated Tracklet File")
+    s.add_argument("ids", nargs="*", help="candidates to search (default: all)")
+    s.add_argument("--known-only", action="store_true", help="only compare with known (designated) objects")
+    s.add_argument("--itf-only", action="store_true", help="only search the Isolated Tracklet File")
+    s.add_argument("--download", action="store_true", help="download fresh Distant.txt / itf.txt.gz even if cached")
+    s.add_argument("--distant", help="orbit file or URL instead of the MPC's Distant.txt (MPCORB.DAT[.gz] works too)")
+    s.add_argument("--itf", help="ITF file or URL instead of the MPC's itf.txt.gz")
+    s.add_argument("--id-tol", type=float, default=PRIOR_DEFAULTS["id_tol"],
+                   help="rms (arcsec) below which the candidate is that known object (default %(default)s)")
+    s.add_argument("--max-rate", type=float, default=PRIOR_DEFAULTS["max_rate"],
+                   help="keep ITF tracklets moving at most this fast, arcsec/h (default %(default)s; changing it rebuilds the index)")
+    s.add_argument("--verify", type=int, default=PRIOR_DEFAULTS["verify"],
+                   help="refit the orbit with up to N ITF matches per candidate to confirm them (default %(default)s, 0 = off)")
+    s.add_argument("--max-sigma", type=float, default=PRIOR_DEFAULTS["max_sigma"] / 60.0,
+                   help="search the ITF only where the predicted 1-sigma uncertainty is at most this, arcmin (default %(default)g)")
+    s.add_argument("--timeout", type=float, default=PRIOR_DEFAULTS["cand_timeout"],
+                   help="give up on a candidate after this many seconds (default %(default)g)")
+    s.add_argument("--resume", action="store_true", help="skip candidates already searched with the same files and settings")
+    s.add_argument("--no-link", action="store_true",
+                   help="don't fetch the MPC observations of shortlisted known objects for a joint fit (they stay unconfirmed)")
+    s.add_argument("--purge", action="store_true", help="delete the stored results (of the candidates given, or all) and stop")
+    s.add_argument("--purge-files", action="store_true", help="also delete the downloaded Distant.txt / ITF and the ITF index")
+    s.add_argument("--own", help="extra station codes to treat as yours, comma separated (stored)")
+    s.add_argument("--show", action="store_true", help="show the stored results without searching")
+    s.add_argument("--all", action="store_true", help="list every candidate, not only those with matches")
+    s.add_argument("--details", action="store_true", help="print every match with its MPC lines")
+    s.set_defaults(func=cmd_mpcsearch)
+
     s = sub.add_parser("priority", help="flag/unflag priority targets")
     s.add_argument("action", choices=["add", "rm", "list"])
     s.add_argument("ids", nargs="*")
@@ -4651,6 +6374,7 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     if args.cmd == "station" and args.action in ("add", "rm") and not args.code:
         raise SystemExit("station add/rm needs a code")
+    r = 0
     try:
         r = args.func(args)
     except ValueError as e:          # user errors: print a clean message instead of a traceback

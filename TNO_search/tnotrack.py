@@ -74,7 +74,7 @@ except Exception:  # pragma: no cover
     erfa = None
     HAVE_ERFA = False
 
-__version__ = "1.5.1"
+__version__ = "1.6"
 
 HF_BASE = "https://huggingface.co/datasets/huangzs/decam-tno-candidates/resolve/main"
 MPC_OBSCODES_URL = "https://minorplanetcenter.net/iau/lists/ObsCodes.html"
@@ -4344,11 +4344,14 @@ def sky_payload(site, rows, meta, status):
     return sky_svg(pts, [(site, meta)])
 
 
+_PRECISE_KEYS = {"ra_deg", "dec_deg", "anchors", "t0"}         # coordinates: keep 6 decimals (0.004")
+
+
 def _round_floats(o, nd=4):
     if isinstance(o, float):
         return round(o, nd)
     if isinstance(o, dict):
-        return {k: _round_floats(v, nd) for k, v in o.items()}
+        return {k: _round_floats(v, 6 if k in _PRECISE_KEYS else nd) for k, v in o.items()}
     if isinstance(o, list):
         return [_round_floats(v, nd) for v in o]
     return o
@@ -4369,7 +4372,48 @@ def parse_angle_arcsec(s):
     return v * {"'": 60, "arcmin": 60, "m": 60, '"': 1, "arcsec": 1, "s": 1, "d": 3600, "deg": 3600}[u]
 
 
-def build_static_app(db, codes, date_arg=None, nights=1, window=30, plan_fn=None, progress=print, filters=None):
+EPH_COLS = ("ra", "dec", "delta", "V", "rate", "rate_pa", "smaj", "smin", "unc_pa", "elong")
+EPH_ROUND = (6, 6, 6, 2, 3, 1, 2, 2, 1, 1)
+
+
+def ephem_anchors(db, start_date, days=10, progress=None):
+    """Daily geocentric ephemeris of every candidate (0h UT, from the day before start_date to days+2 after):
+    the static report interpolates these and adds the station's view in the browser."""
+    m0 = datetime_to_mjd(dt.datetime(start_date.year, start_date.month, start_date.day)) - 1.0
+    ts = m0 + np.arange(days + 4, dtype=float)
+    geo = Site("500", "geocentre", 0.0, 0.0, 0.0)
+    out = {}
+    orbs = db.orbits()
+    for k, orb in enumerate(orbs):
+        if progress and k % 50 == 0:
+            progress(f"  daily ephemerides {k}/{len(orbs)} ...")
+        try:
+            e = ephemeris(orb, geo, ts)
+        except (RuntimeError, ValueError):
+            continue
+        cols = []
+        for c, nd in zip(EPH_COLS, EPH_ROUND):
+            v = np.asarray(e[c], float)
+            if c == "ra":
+                v = np.degrees(np.unwrap(np.radians(v)))          # continuous for interpolation
+            cols.append([None if not np.isfinite(x) else round(float(x), nd) for x in v])
+        out[orb["cand_id"]] = cols
+    return dict(t0=float(m0), step=1.0, n=len(ts), cols=list(EPH_COLS), c=out, days=days,
+                start=start_date.isoformat())
+
+
+def _static_sites(db, codes):
+    out = {}
+    for c in codes:
+        s, cfg = db.site(c), db.station_cfg(c)
+        if s is None or s.geocentric:
+            continue
+        out[c] = dict(code=c, name=s.name, lat=s.lat, lon=s.lon, rho_cos=s.rho_cos, rho_sin=s.rho_sin, tz=s.tz_hours,
+                      lim=cfg.get("lim_mag") or 22.0, min_alt=cfg.get("min_alt") or 25.0, fov=cfg.get("fov_arcmin") or 20.0)
+    return out
+
+
+def build_static_app(db, codes, date_arg=None, nights=1, window=30, plan_fn=None, progress=print, filters=None, eph_days=10):
     """The graphical interface as one self-contained, read-only HTML file: all data for the chosen
     stations and nights is embedded, so it works offline with the same filters, tabs and panels."""
     status = candidate_status(db)
@@ -4412,6 +4456,9 @@ def build_static_app(db, codes, date_arg=None, nights=1, window=30, plan_fn=None
     data["wamo"] = wamo_payload(db)
     data["prior"] = prior_payload(db)
     data["obslog"] = obslog_payload(db)
+    if eph_days and eph_days > 0:
+        data["anchors"] = ephem_anchors(db, base, int(eph_days), progress)
+        data["sites"] = _static_sites(db, [c for c, _ in sites])
     for cid in db.candidate_ids():
         data["cands"][cid] = cand_static(db, cid, status.get(cid))
         data["psv"][cid] = export_psv(db.observations(cid), cid)
@@ -4664,6 +4711,83 @@ const $=s=>document.querySelector(s);
 let SEQ={plan:0,prom:0,sky:0,cand:0},DETAIL=null,EDIT=null,INIT=null,PLAN=null,PROM=null,statusFilter='all',COLORS={},SEL=null,sortKey=null,sortAsc=false,VIEW='station';
 const S=window.STATIC||null,RO=!!S;
 const LS={get:k=>{try{return localStorage.getItem(k)}catch(e){return null}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}}};
+// ---- static report: ephemerides computed in the browser from the embedded daily geocentric positions ----
+const R2D=180/Math.PI,AU_ER=6378.137/149597870.7,JSN={};
+const mjdOf=d=>Date.parse(d+'T00:00:00Z')/86400000+40587;
+const hmOf=m=>{let x=Math.round((((m%1)+1)%1)*1440)%1440;return String(Math.floor(x/60)).padStart(2,'0')+':'+String(x%60).padStart(2,'0')};
+const raHMS=(d,n=1)=>{d=((d%360)+360)%360/15;let h=Math.floor(d),m=Math.floor((d-h)*60),s=((d-h)*60-m)*60;if(+s.toFixed(n)>=60){s=0;m++}if(m>=60){m=0;h=(h+1)%24}return `${String(h).padStart(2,'0')} ${String(m).padStart(2,'0')} ${s.toFixed(n).padStart(n?n+3:2,'0')}`};
+const decDMS=(d,n=0)=>{const sg=d<0?'-':'+';d=Math.abs(d);let D=Math.floor(d),m=Math.floor((d-D)*60),s=((d-D)*60-m)*60;if(+s.toFixed(n)>=60){s=0;m++}if(m>=60){m=0;D++}return `${sg}${String(D).padStart(2,'0')} ${String(m).padStart(2,'0')} ${s.toFixed(n).padStart(n?n+3:2,'0')}`};
+const vec=(ra,dec)=>[Math.cos(dec*D2R)*Math.cos(ra*D2R),Math.cos(dec*D2R)*Math.sin(ra*D2R),Math.sin(dec*D2R)];
+const radec=v=>{const r=Math.hypot(v[0],v[1],v[2]);return [((Math.atan2(v[1],v[0])*R2D)%360+360)%360,Math.asin(v[2]/r)*R2D]};
+const sepDeg=(a,b)=>Math.acos(Math.max(-1,Math.min(1,(a[0]*b[0]+a[1]*b[1]+a[2]*b[2])/Math.hypot(...a)/Math.hypot(...b))))*R2D;
+function precMat(m){const T=(m-51544.5)/36525,as=x=>x/3600*D2R;          // IAU 1976, J2000 -> mean equator of date
+ const z0=as(2306.2181*T+0.30188*T*T+0.017998*T**3),z=as(2306.2181*T+1.09468*T*T+0.018203*T**3),th=as(2004.3109*T-0.42665*T*T-0.041833*T**3);
+ const cz0=Math.cos(z0),sz0=Math.sin(z0),cz=Math.cos(z),sz=Math.sin(z),ct=Math.cos(th),st=Math.sin(th);
+ return [[cz0*ct*cz-sz0*sz,-sz0*ct*cz-cz0*sz,-st*cz],[cz0*ct*sz+sz0*cz,-sz0*ct*sz+cz0*cz,-st*sz],[cz0*st,-sz0*st,ct]]}
+const mul=(M,v)=>[M[0][0]*v[0]+M[0][1]*v[1]+M[0][2]*v[2],M[1][0]*v[0]+M[1][1]*v[1]+M[1][2]*v[2],M[2][0]*v[0]+M[2][1]*v[1]+M[2][2]*v[2]];
+const lstDeg=(m,lon)=>((280.46061837+360.98564736629*(m-51544.5)+lon)%360+360)%360;
+const altOf=(vd,m,s)=>{const [ra,dec]=radec(vd),H=(lstDeg(m,s.lon)-ra)*D2R,p=s.lat*D2R;return Math.asin(Math.max(-1,Math.min(1,Math.sin(p)*Math.sin(dec*D2R)+Math.cos(p)*Math.cos(dec*D2R)*Math.cos(H))))*R2D};
+function sunDate(m){const n=m-51544.5,g=(357.528+0.9856003*n)*D2R,l=(280.460+0.9856474*n+1.915*Math.sin(g)+0.020*Math.sin(2*g))*D2R,e=(23.439-4e-7*n)*D2R;
+ return [Math.cos(l),Math.cos(e)*Math.sin(l),Math.sin(e)*Math.sin(l)]}      // direction, equator of date
+function moonDate(m){const T=(m-51544.5)/36525,S_=(a,b)=>Math.sin((a+b*T)*D2R),C_=(a,b)=>Math.cos((a+b*T)*D2R);
+ const l=(218.32+481267.881*T+6.29*S_(135.0,477198.87)-1.27*S_(259.3,-413335.36)+0.66*S_(235.7,890534.22)+0.21*S_(269.9,954397.74)-0.19*S_(357.5,35999.05)-0.11*S_(186.5,966404.03))*D2R;
+ const b=(5.13*S_(93.3,483202.02)+0.28*S_(228.2,960400.89)-0.28*S_(318.3,6003.15)-0.17*S_(217.6,-407332.21))*D2R;
+ const par=0.9508+0.0518*C_(135.0,477198.87)+0.0095*C_(259.3,-413335.36)+0.0078*C_(235.7,890534.22)+0.0028*C_(269.9,954397.74),e=23.439*D2R;
+ const x=Math.cos(b)*Math.cos(l),y=Math.cos(b)*Math.sin(l),z=Math.sin(b);return {v:[x,Math.cos(e)*y-Math.sin(e)*z,Math.sin(e)*y+Math.cos(e)*z],par}}
+function moonBright(malt,oalt,sep,ill,k=0.2){if(malt<=0)return 0;const a=Math.acos(Math.max(-1,Math.min(1,2*ill-1)))*R2D,is=10**(-0.4*(3.84+0.026*a+4e-9*a**4));
+ const fs=10**5.36*(1.06+Math.cos(sep*D2R)**2)+10**(6.15-sep/40),X=z=>(1-0.96*Math.sin(z*D2R)**2)**-0.5,zm=90-Math.min(malt,90),z=90-Math.max(5,Math.min(oalt,90));
+ const bm=fs*is*10**(-0.4*k*X(zm))*(1-10**(-0.4*k*X(z))),b0=79.0*10**(-0.4*k*(X(z)-1))*X(z);return 2.5*Math.log10((bm+b0)/b0)}
+function ancAt(cid,m){const A=S.anchors,c=A&&A.c[cid];if(!c)return null;let i=Math.floor((m-A.t0)/A.step)-1;i=Math.max(0,Math.min(A.n-4,i));
+ const u=(m-A.t0)/A.step-i,o={};A.cols.forEach((k,j)=>{const y=c[j].slice(i,i+4);if(y.some(v=>v==null)){o[k]=null;return}
+  o[k]=y[0]*(u-1)*(u-2)*(u-3)/-6+y[1]*u*(u-2)*(u-3)/2+y[2]*u*(u-1)*(u-3)/-2+y[3]*u*(u-1)*(u-2)/6});return o}
+function topo(e,m,s){const g=vec(e.ra,e.dec).map(x=>x*e.delta),L=lstDeg(m,s.lon)*D2R;   // geocentric -> topocentric (J2000)
+ const v=[g[0]-AU_ER*s.rho_cos*Math.cos(L),g[1]-AU_ER*s.rho_cos*Math.sin(L),g[2]-AU_ER*s.rho_sin];return v}
+function ephInRange(date){const A=S&&S.anchors;if(!A)return false;const m=mjdOf(date);return m>=mjdOf(A.start)&&m<=mjdOf(A.start)+A.days-1}
+function jsNight(code,date){const key=code+date;if(JSN[key])return JSN[key];const s=S.sites[code];
+ const start=mjdOf(date)+0.5-(s.lon>180?s.lon-360:s.lon)/360,g=[],sun=[],moon=[],mv=[],ill=[];
+ for(let k=0;k<=288;k++){const m=start+k*5/1440,sv=sunDate(m),mo=moonDate(m);g.push(m);sun.push(altOf(sv,m,s));
+  const ma=altOf(mo.v,m,s);moon.push(ma-mo.par*Math.cos(ma*D2R));mv.push(mo.v);ill.push((1-Math.cos(sepDeg(sv,mo.v)*D2R))/2)}
+ const di=g.map((_,k)=>k).filter(k=>sun[k]<-18),N={grid:g,sun,moon,mv,ill,di,P:precMat(start+0.5)};
+ if(di.length){N.dark_start=g[di[0]];N.dark_end=g[di[di.length-1]];N.dark_hours=di.length*5/60;N.tmid=di.reduce((a,k)=>a+g[k],0)/di.length;
+  N.moon_illum=di.reduce((a,k)=>a+ill[k],0)/di.length;N.moon_up=di.filter(k=>moon[k]>0).length*5/60}
+ N.summary=`${code} ${s.name} - night of ${date} | `+(di.length?`dark (Sun<-18°) ${hmOf(N.dark_start)}-${hmOf(N.dark_end)} UT, ${N.dark_hours.toFixed(1)} h | Moon ${Math.round(N.moon_illum*100)}% lit, up ${N.moon_up.toFixed(1)} h of dark`:'no darkness below -18°')
+  +` | limit V=${(+s.lim).toFixed(1)}, min alt ${(+s.min_alt).toFixed(0)}°, FOV ${(+s.fov).toFixed(0)}' | computed in the browser`;
+ return JSN[key]=N}
+function jsPos(cid,m,s,N){const e=ancAt(cid,m);if(!e||e.ra==null||e.delta==null)return null;const t=topo(e,m,s),[ra,dec]=radec(t),vd=mul(N.P,t);
+ return Object.assign(e,{ra,dec,vd,alt:altOf(vd,m,s)})}
+function jsCandNight(cid,code,date){const s=S.sites[code],N=jsNight(code,date);if(!s||!S.anchors.c[cid])return null;
+ let idx=N.grid.map((_,k)=>k).filter(k=>N.sun[k]<6);if(!idx.length)idx=N.grid.map((_,k)=>k);
+ const P=idx.map(k=>jsPos(cid,N.grid[k],s,N));if(P.some(p=>!p))return null;
+ const sep=idx.map((k,j)=>sepDeg(N.mv[k],P[j].vd)),r1=x=>Math.round(x*10)/10;
+ const out={chart:{t:idx.map(k=>hmOf(N.grid[k])),alt:P.map(p=>r1(p.alt)),sun:idx.map(k=>r1(N.sun[k])),moon:idx.map(k=>r1(N.moon[k])),min_alt:+s.min_alt,
+  dm:idx.map((k,j)=>Math.round(moonBright(N.moon[k],P[j].alt,sep[j],N.ill[k])*100)/100),illum:idx.reduce((a,k)=>a+N.ill[k],0)/idx.length},
+  night:{date,site:code,tz:s.tz,summary:N.summary}};
+ if(N.dark_start!=null){const rows=[];for(let m=Math.ceil(N.dark_start*48)/48;m<=N.dark_end+1e-6;m+=1/24){const p=jsPos(cid,m,s,N),k=Math.min(288,Math.max(0,Math.round((m-N.grid[0])*288)));
+   rows.push({ut:hmOf(m),ra:raHMS(p.ra,1),dec:decDMS(p.dec,0),ra_deg:+p.ra.toFixed(6),dec_deg:+p.dec.toFixed(6),alt:r1(p.alt),V:p.V,rate:p.rate,pa:p.rate_pa,
+    smaj:p.smaj,smin:p.smin,unc_pa:p.unc_pa,sun_alt:r1(altOf(sunDate(m),m,s)),elong:p.elong==null?null:r1(p.elong),moon_alt:r1(N.moon[k]),
+    moon_sep:r1(sepDeg(moonDate(m).v,p.vd)),moon_illum:Math.round(N.ill[k]*1000)/1000})}out.eph=rows}
+ return out}
+function jsPlan(code,date){const s=S.sites[code],N=jsNight(code,date),rows=[];
+ const dk=N.di.filter((_,j)=>j%2==0);                                    // 10-min steps over the dark hours
+ for(const cid of Object.keys(S.anchors.c)){const c=S.cands[cid]||{};let best=null,hrs=0,w0=null,w1=null;
+  for(const k of dk){const p=jsPos(cid,N.grid[k],s,N);if(!p)continue;if(p.alt>=s.min_alt){hrs+=10/60;if(w0==null)w0=N.grid[k];w1=N.grid[k]}if(!best||p.alt>best.alt)best=Object.assign(p,{t:N.grid[k]})}
+  if(!best){rows.push({cid,error:'no ephemeris'});continue}
+  const margin=best.V==null?null:s.lim-best.V,obs=hrs>0,pr=50*Math.max(0,Math.min((margin??0)/1.5,1))+50*Math.min(hrs/3,1);
+  const k=Math.round((best.t-N.grid[0])*288);
+  rows.push({cid,score:obs?+pr.toFixed(1):0,promise:+pr.toFixed(1),V:best.V,margin,maxalt:+best.alt.toFixed(1),hours:+hrs.toFixed(2),hours_win:null,nights_win:null,
+   best_ut:hmOf(best.t),win_ut:w0!=null?hmOf(w0)+'–'+hmOf(w1):'',ra:raHMS(best.ra,1),dec:decDMS(best.dec,0),ra_deg:best.ra,dec_deg:best.dec,rate:best.rate,rate_pa:best.rate_pa,
+   smaj:best.smaj,smin:best.smin,unc_pa:best.unc_pa,moon_sep:+sepDeg(N.mv[Math.min(288,Math.max(0,k))],best.vd).toFixed(1),elong:best.elong,status:c.status||'open',
+   nights:(c.nights||[]).length,tags:['ephemeris only (no planner score)'],observable:obs,faint:margin!=null&&margin<0,priority:!!c.priority_flag,assigned:c.assigned||[]})}
+ rows.sort((a,b)=>(b.score||0)-(a.score||0));
+ return {meta:{site:code,name:s.name,date,lim:s.lim,min_alt:s.min_alt,fov:s.fov,tz:s.tz,summary:N.summary,dark_hours:N.dark_hours||0,moon_illum:N.moon_illum||0,
+   window_days:(S.init||{}).window_days,light:true},rows,counts:{faint:rows.filter(r=>r.observable&&r.faint).length,unobservable:rows.filter(r=>!r.error&&!r.observable).length}}}
+function jsPromising(date){const by={};
+ for(const code of Object.keys(S.sites)){for(const r of jsPlan(code,date).rows){if(r.error)continue;(by[r.cid]=by[r.cid]||[]).push([code,r])}}
+ const rows=Object.entries(by).map(([cid,L])=>{L.sort((a,b)=>b[1].promise-a[1].promise);const [code,r]=L[0];
+  return {cid,status:r.status,priority:r.priority,assigned:r.assigned,promise:r.promise,V:r.V,margin:r.margin,site:code,hours:r.hours,hours_win:null,nights_win:null,
+   best_ut:r.observable?r.best_ut:'',maxalt:r.observable?r.maxalt:null,smaj:r.smaj,last:null,
+   per_site:L.map(([c,x])=>({code:c,tonight:x.hours,win:null,margin:x.margin,nights:null,best_ut:x.best_ut,maxalt:x.maxalt,faint:!(x.margin!=null&&x.margin>=0)}))}});
+ rows.sort((a,b)=>b.promise-a.promise);return {date,days:1,rows,light:true}}
 function staticApi(p,body){
  if(body!==undefined)throw new Error('This report is a read-only snapshot: use the program to make changes.');
  const u=new URL(p,'http://x/'),q=Object.fromEntries(u.searchParams),site=q.site,date=q.date||S.default_date;
@@ -4675,11 +4799,13 @@ function staticApi(p,body){
   case '/api/obslog':return S.obslog||{groups:[],statuses:[],colors:{},outcome_colors:{},wamo_colors:{}};
   case '/api/prior':return S.prior||{rows:[],flags:{},files:{},colors:{},own:[],last:null};
   case '/api/prior/status':return {running:false};
-  case '/api/plan':return need((S.plans[site]||{})[date],`The night of ${date} at ${site}`);
-  case '/api/promising':return need(S.promising[date],`The night of ${date}`);
+  case '/api/plan':if(!(S.plans[site]||{})[date]&&ephInRange(date)&&S.sites[site])return jsPlan(site,date);
+   return need((S.plans[site]||{})[date],`The night of ${date} at ${site}`);
+  case '/api/promising':if(!S.promising[date]&&ephInRange(date))return jsPromising(date);return need(S.promising[date],`The night of ${date}`);
   case '/api/skymap':return {svg:need((S.sky[site]||{})[date],`The sky map for ${date}`)};
   case '/api/cand':{const c=need(S.cands[q.id],'Candidate '+q.id);const nd=((S.nightdata[site]||{})[date])||{};const x=nd[q.id],b=nd._base;
-   const out=Object.assign({},c);if(x&&b){out.chart=Object.assign({},b.chart,{alt:x.alt,dm:x.dm});out.night=b.night;out.eph=x.eph}return out}}
+   const out=Object.assign({},c);if(x&&b){out.chart=Object.assign({},b.chart,{alt:x.alt,dm:x.dm});out.night=b.night;out.eph=x.eph}
+   else if(ephInRange(date)&&S.sites[site]){const j=jsCandNight(q.id,site,date);if(j)Object.assign(out,j)}return out}}
  throw new Error('not available in a static report')}
 function dlPSV(cid){const b=new Blob([S.psv[cid]||''],{type:'text/plain'});const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=cid+'.psv';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}
 async function api(p,body){if(S)return staticApi(p,body);const r=await fetch(p,body!==undefined?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{});
@@ -4691,6 +4817,7 @@ const sgn=(v,d=1)=>v==null?'–':(v>=0?'+':'')+Number(v).toFixed(d);
 function tint(hex,a){const n=parseInt(hex.slice(1),16);return `rgba(${n>>16&255},${n>>8&255},${n&255},${a})`}
 const pill=s=>`<span class="pill" style="background:${COLORS[s]||'#888'}">${esc(s)}</span>`;
 function toast(m,err){const t=$('#toast');t.textContent=m;t.className='show'+(err?' err':'');clearTimeout(t._h);t._h=setTimeout(()=>t.className='',2600)}
+function staticDates(){const D=new Set(S.dates);if(S.anchors)for(let k=0;k<S.anchors.days;k++)D.add(shiftDate(S.anchors.start,k));return [...D].sort()}
 function shiftDate(d,n){const x=new Date(d+'T12:00:00Z');x.setUTCDate(x.getUTCDate()+n);return x.toISOString().slice(0,10)}
 
 async function init(){
@@ -4702,7 +4829,7 @@ async function init(){
  document.querySelectorAll('.chip').forEach(b=>b.onclick=()=>{statusFilter=b.dataset.s;document.querySelectorAll('.chip').forEach(x=>x.classList.toggle('on',x===b));renderTable()});
  $('#station').onchange=()=>{$('#lim').value='';$('#minalt').value='';refresh()};
  $('#date').onchange=refresh;$('#lim').onchange=refresh;$('#minalt').onchange=refresh;
- const step=n=>{if(RO){const i=S.dates.indexOf($('#date').value)+n;if(i<0||i>=S.dates.length){toast('Only '+S.dates.join(', ')+' in this snapshot',true);return}$('#date').value=S.dates[i]}else $('#date').value=shiftDate($('#date').value,n);refresh()};
+ const step=n=>{if(RO){const D=staticDates(),i=D.indexOf($('#date').value)+n;if(i<0||i>=D.length){toast('Only '+D[0]+' to '+D[D.length-1]+' in this snapshot',true);return}$('#date').value=D[i]}else $('#date').value=shiftDate($('#date').value,n);refresh()};
  $('#prev').onclick=()=>step(-1);$('#next').onclick=()=>step(1);
  document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>setView(t.dataset.v));
  $('#hmode').options[1].text='next '+INIT.window_days+' nights';
@@ -4715,7 +4842,8 @@ async function init(){
  if(RO&&S.filters)$('#freset').title='back to the settings this report was made with';
  $('#showall').addEventListener('change',fLabels);
  if(RO){document.body.classList.add('ro');$('#robanner').innerHTML=`Read-only snapshot generated ${esc(S.generated.replace('T',' ').replace('Z',' UTC'))} · night${S.dates.length>1?'s':''} ${esc(S.dates[0])}${S.dates.length>1?' to '+esc(S.dates[S.dates.length-1]):''} · open <code>python tnotrack.py gui</code> to log observations or change assignments`;
-  $('#date').min=S.dates[0];$('#date').max=S.dates[S.dates.length-1];$('#date').value=S.default_date;
+  {const D=staticDates();$('#date').min=D[0];$('#date').max=D[D.length-1];$('#date').value=S.default_date;
+   if(S.anchors)$('#robanner').innerHTML+=` · ephemerides of every candidate up to ${esc(D[D.length-1])} (computed in the page; planner scores only for the night${S.dates.length>1?'s':''} above)`}
   $('#lim').disabled=true;$('#minalt').disabled=true;$('#lim').title=$('#minalt').title='fixed in a snapshot';$('#ver').textContent='v'+INIT.version+' · report'}
  VIEW=LS.get(RO?'tt_view_ro':'tt_view')||(RO?'promising':'station');document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.dataset.v==VIEW));
  ['station','promising','sky','obs','mpc','prior'].forEach(k=>$('#v-'+k).hidden=k!=VIEW);
@@ -6181,7 +6309,7 @@ def cmd_report(args):
         print(f"Building snapshot for {', '.join(codes)} ({args.nights} night{'s' if args.nights > 1 else ''}) ...")
         filt = dict(vmax=None if str(args.v_max).lower() in ("any", "none") else float(args.v_max),
                     hmin=float(args.min_hours), smax=parse_angle_arcsec(args.max_sigma))
-        page = build_static_app(db, codes, args.date, args.nights, args.window, filters=filt)
+        page = build_static_app(db, codes, args.date, args.nights, args.window, filters=filt, eph_days=args.eph_days)
         Path(args.out).write_text(page, encoding="utf-8")
         print(f"Wrote {args.out} ({len(page.encode()) / 1e6:.1f} MB): the interface, read-only, works offline")
         return
@@ -6483,7 +6611,9 @@ def build_parser():
     s.add_argument("--no-plan", action="store_true")
     s.add_argument("--all", action="store_true")
     s.add_argument("--window", type=int, default=30, help="nights counted for the promising list (default 30)")
-    s.add_argument("--nights", type=int, default=1, help="number of nights to include, starting with --date (default 1)")
+    s.add_argument("--nights", type=int, default=1, help="number of nights with the full planner, starting with --date (default 1)")
+    s.add_argument("--eph-days", type=int, default=10,
+                   help="days of ephemerides for every candidate, computed in the page (default 10, 0 = none)")
     s.add_argument("--classic", action="store_true", help="the long-form report (all sections on one page, printable)")
     s.add_argument("--v-max", default=str(REPORT_FILTERS["vmax"]), help="initial 'V ≤' slider of the report (default 22.7; 'any')")
     s.add_argument("--min-hours", default=REPORT_FILTERS["hmin"], type=float, help="initial 'Hours ≥' slider (default 1.5, tonight)")

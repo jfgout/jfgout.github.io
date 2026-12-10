@@ -193,6 +193,74 @@ The magnitude difference from the prediction (ΔV, with rough band corrections) 
 
 In the interface, the **MPC search** tab has a **Search the MPC** button. Leave the box next to it empty to search all candidates, or type one or more IDs (`C033, C504`). The table then shows just those candidates, with or without matches, and the candidates just searched are outlined. **Clear results…** deletes the stored results of the candidates in the box, or of all of them. When clearing everything, it also offers to delete the downloaded files. The search runs in the background with a progress bar and a **Cancel** button, so you can keep working. Cancelling keeps the results of the candidates already done, and **skip candidates already searched** continues from there. **↻** on a row, or **Search the MPC for …** in the candidate panel, searches that one candidate again. The tab shows the files in use, your stations, and a row per candidate with matches. **▸** opens every known object and ITF tracklet found, with its offset, significance, rate, refit result and the MPC lines. Designations link to the MPC database page. Expect well under a minute for the known-object search. The first ITF search spends most of its time downloading and indexing the file, and later searches reuse the index.
 
+## Other searches (OrbitSift, TESS, the ALE team)
+
+Other teams publish candidates that may be yours, usually with only a, e, i and a magnitude, and with their positions withheld. Import their lists, and every candidate is matched by orbit shape:
+
+```
+python tnotrack.py external import OrbitSift_registry.csv     # id, st (SUB/NOT/DES), a, e, q, i, V
+python tnotrack.py external import TESS_Han2026.csv           # id, status, a, e, i, H, V  (in the external/ folder)
+python tnotrack.py external import ALE_DECam_candidates.csv   # id, ev: the ALE team's own flags (MPC = reported)
+python tnotrack.py external list            # matches worth attention (--all: also weak and rejected ones)
+python tnotrack.py external confirm C180 TESS "TESS TNO-1"    # the same object
+python tnotrack.py external reject C254 OrbitSift GCT0040     # not the same object
+python tnotrack.py external undo C254 OrbitSift GCT0040
+python tnotrack.py external clear TESS
+```
+
+Any CSV with the columns `id, status, a, e, i` (plus optionally `q, H, V, desig, note`) works. The list's name is guessed from the IDs (GCT means OrbitSift); otherwise use `--source NAME`. A file with `id, ev` columns is read as the ALE team's flags. Importing a list again replaces it.
+
+**Statuses** and what they mean for credit (credit goes to the first report the MPC receives):
+
+| Status | From | Credit |
+|---|---|---|
+| designated | OrbitSift DES, or `desig` given | likely taken |
+| reported | ALE flag *MPC* (already reported to the MPC; the flag doesn't say by whom; the ALE team invites others to report) | likely taken |
+| submitted | OrbitSift SUB ("candidate": archival astrometry submitted, held for review) | likely taken, if accepted |
+| queued | OrbitSift NOT ("not yet submitted": second batch) | at risk: report first |
+| published | TESS paper, not submitted | none |
+
+**Matching.** The candidate's a, e and i (the dataset's elements) must agree with theirs within:
+- a: 0.6% of a (at least 0.2 au);
+- e: 0.004;
+- i: 0.05°.
+
+To each limit the program adds half a unit of the list's last digit, since OrbitSift gives i to 1° and e to 0.01, and three times the uncertainty of our own fitted orbit, which is large for short arcs. The magnitude must also agree: their V minus our H between 14.3 and 18 (widened for orbits that come closer than 30 au or go beyond 60, from 5 log(q(q−1)) − 0.6 to 5 log(Q(Q+1)) + 0.6), or |ΔH| ≤ 1.2 when they give H. With OrbitSift's rounding, these limits are the ones of the original cross-match: 0.55° in i, about 0.008 in e, and max(0.25 au, 0.6%) in a.
+
+The *chance* column repeats the test with their orbit shifted by ±3–6° in i or ±3–4% in a, and gives the average number of our candidates that would match **as closely as this one**. The window is shrunk to how close the match actually is (down to a quarter of it; the rounding of their values is always allowed in full), so a near-exact agreement scores better than one at the edge of the limits. Strength follows from it:
+- **strong:** chance ≤ 0.1, no other candidate as close to their object, and no other object of theirs matching this candidate;
+- **probable:** chance ≤ 0.5;
+- **weak:** anything else. Weak matches are listed but don't flag a candidate.
+- Without a fitted orbit, an arc under one year moves one step down (strong to probable, probable to weak).
+- With a fitted orbit, each match is scored twice: with our orbit's uncertainty, and on the elements alone (when they match without it). The better score is kept, so a short arc's large uncertainty does not hide a near-exact agreement. A match that passes only thanks to our uncertainty, and is ambiguous (other candidates as close, or other objects of theirs matching too), is weak.
+- **Corroboration:** when objects from two different lists agree with each other and both match the same candidate, and one of them picks that candidate unambiguously, the match is marked *agrees with …* and becomes strong (if it is at least probable on its own). Example: C180 = OrbitSift GCT0349 = TESS TNO-1.
+
+The matches are recomputed automatically the first time the program opens a database matched with an older rule.
+
+The *mult.* column counts the candidates matching their object and their objects matching this candidate (for example C254 matches both GCT0004 and GCT0040).
+
+Matches are probabilistic. They are most reliable at high inclination or eccentricity, and weakest among cold classicals (i of about 2–5°, e of about 0.05). Use **same** / **not the same** (or `confirm` / `reject`) to record what you know, for example that C164 is 2026 XB1.
+
+**Where it shows:**
+- **Flags column**, right after the ID in the station plan, the most-promising list and the MPC status tab (and next to the ID in the candidate panel and the Observations tab). It holds every flag: the known-object match (*= 2019 YB1*), the Isolated Tracklet File (*ITF ✓1*, *ITF ?2*, *credit ✗ / ?*), a team's own flag (*ALE reported*) and one status flag from the other lists. Hover any flag for its details; click the column header to sort by it (claimed first). The other-lists status flag (hover it for the matches) is one of:
+  - **credit ✗** (red): claimed: designated, reported to the MPC or submitted by another team, with a strong match or their own flag;
+  - **maybe claimed** (rose): the same, but the match is only probable;
+  - **race** (amber): another team plans to submit it (OrbitSift "not yet submitted"); **race?** if the match is only probable. Make sure a second night at this opposition is reported to the MPC, by anyone, before they submit;
+  - **race won** (green): a race where you already have two reported nights, so this opposition has the earlier second night;
+  - **listed** (blue): in a list, nothing submitted (e.g. TESS only): credit not affected.
+  - **list?** (grey): only a weak resemblance to an object in another list (probably a different object). Resemblances that fit only because our own orbit is very uncertain are left out.
+  - A team's own flag also gets its badge (**ALE reported**). The **credit ✗ / ?** badge from the Isolated Tracklet File search is kept when it says more than the other lists do.
+- **Notes column** (station plan and most promising), and the line under each candidate in the Observations and MPC status tabs: the details, for example *OrbitSift GCT0349: not yet submitted · agrees with TESS TNO-1*, *(probable match)*, or *resembles … (weak)*. At most three, then *+N more*.
+- **Candidate panel:** an *Other lists* box, whether or not the MPC search has been run. It gives the verdict for discovery credit (claimed, race or not affected), then every match: their object with a link to the list, its status, their a / e / i, Δa, Δe, Δi, magnitude, chance and multiplicity. Weak and rejected matches are included, with **same** / **not the same** buttons. If no list has been imported yet, the box says so.
+- **Other lists filter** (station plan toolbar, also applies to the most-promising list): any · in another list · claimed or maybe claimed · race · race won · in no other list · hide claimed. The line under the toolbar counts how many of the candidates shown are in other lists.
+- **Text filters** (station plan and Observations tab) also search the other lists: type *GCT0264*, *TESS* or *OrbitSift*.
+- **Observations CSV** has an *other_lists* column.
+- **Discovery credit:** the column and the **credit ✗ / ?** badge take other teams' reports into account. **hide MPC matches** also hides candidates likely taken by another team.
+- **MPC search tab:**
+  - an *Other searches* column, with each match (Δa, Δe, Δi, magnitude, chance, multiplicity) under ▸;
+  - **import a list…**, **re-match** (after new orbit fits), and the list of their objects that match none of yours;
+  - `cand list` shows the same flags.
+
 ## Priority targets and station assignments
 
 ```

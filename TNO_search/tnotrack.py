@@ -74,7 +74,7 @@ except Exception:  # pragma: no cover
     erfa = None
     HAVE_ERFA = False
 
-__version__ = "1.6"
+__version__ = "1.7"
 
 HF_BASE = "https://huggingface.co/datasets/huangzs/decam-tno-candidates/resolve/main"
 MPC_OBSCODES_URL = "https://minorplanetcenter.net/iau/lists/ObsCodes.html"
@@ -971,7 +971,7 @@ class DB:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.con = sqlite3.connect(str(self.path), check_same_thread=False, timeout=30)
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(SCHEMA + PRIOR_SCHEMA)
+        self.con.executescript(SCHEMA + PRIOR_SCHEMA + EXT_SCHEMA)
         self.lock = threading.RLock()
         self._sites = {}
         self._migrate()
@@ -982,7 +982,9 @@ class DB:
         for table, col, typ in (("log", "tracklet", "TEXT"), ("candidates", "priority_updated_at", "TEXT"),
                                 ("observations", "log_uuid", "TEXT"), ("log", "deleted", "INTEGER DEFAULT 0"),
                                 ("prior_known", "gap_yr", "REAL"), ("prior_known", "link_rms", "REAL"),
-                                ("prior_known", "link_note", "TEXT"), ("prior_known", "n_mpc_obs", "INTEGER")):
+                                ("prior_known", "link_note", "TEXT"), ("prior_known", "n_mpc_obs", "INTEGER"),
+                                ("ext_matches", "closeness", "REAL"), ("ext_matches", "corrob", "TEXT"),
+                                ("ext_matches", "sig_only", "INTEGER")):
             cols = {r[1] for r in self.con.execute(f"PRAGMA table_info({table})")}
             if col not in cols:
                 self.con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
@@ -3304,6 +3306,339 @@ def prior_purge(db, cids=None, files=False):
     return msgs
 
 
+# ----------------------------------------------------------------------------
+# Other searches: candidate lists published by other teams, matched by orbit shape
+# ----------------------------------------------------------------------------
+# Other teams (OrbitSift, TESS, ...) publish their objects with orbital elements but usually without positions,
+# so the only possible comparison is the orbit shape: a, e, i (the angles are often withheld).  A match needs
+# all three within the tolerances below, and a brightness consistent with the candidate's H.  The chance of a
+# coincidence is estimated as in a control experiment: the same test with the external orbit shifted in i
+# (+/-3..6 deg) or a (+/-3..4 %), averaged - the number of candidates that would match by accident.
+EXT_STATUS = {   # credit: what it means for discovery credit (MPEC 2010-U20: credit goes to the first report received)
+    "designated": dict(rank=4, color="#be123c", credit="taken", text="already designated"),
+    "reported":   dict(rank=4, color="#be123c", credit="taken", text="already reported to the MPC (by someone)"),
+    "submitted":  dict(rank=3, color="#e11d48", credit="taken", text="submitted to the MPC (held for review)"),
+    "queued":     dict(rank=2, color="#d97706", credit="at risk", text="the team plans to submit it"),
+    "published":  dict(rank=1, color="#2563eb", credit=None, text="published, not submitted to the MPC"),
+    "listed":     dict(rank=1, color="#6b7280", credit=None, text="listed by that team"),
+}
+EXT_SOURCES = {
+    "OrbitSift": dict(short="OS", prefix="GCT", statuses={"SUB": "submitted", "CANDIDATE": "submitted", "NOT": "queued",
+                                                          "DES": "designated"},
+                      url="https://cerati.org/astronomy.html",
+                      about="OrbitSift registry (Cerati): archival DECam astrometry submitted and held for review (SUB), "
+                            "second batch to be submitted (NOT), designated (DES)"),
+    "TESS": dict(short="TESS", prefix="TESS", statuses={}, url="https://arxiv.org/abs/2611.18452",
+                 about="Han et al. 2026, TESS TNOs: barycentric a, e, i; no positions; not submitted to the MPC"),
+    "ALE": dict(short="ALE", prefix="C", statuses={"MPC": "reported"}, url="https://ale-astronomy.org/blog/old-light-new-worlds/",
+                about="the ALE/OpenRSI dataset's status flags (MPC = already reported to the MPC; the flag does not say by whom)"),
+}
+EXT_TOL = dict(a_frac=0.006, a_min=0.2, e=0.004, i=0.05, nsig=3.0, vh=(14.3, 18.0), dH=1.2,
+               strong=0.1, probable=0.5)   # chance limits for the match strength
+EXT_MATCH_RULE = "3"   # bump to re-match stored lists when the matching rule changes
+EXT_CONTROLS = [("i", d) for d in (-6, -5, -4, -3, 3, 4, 5, 6)] + [("a", d) for d in (-0.04, -0.03, 0.03, 0.04)]
+
+EXT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS ext_objects(source TEXT, ext_id TEXT, status TEXT, raw_status TEXT, a REAL, e REAL, i REAL, q REAL,
+  H REAL, V REAL, a_res REAL, e_res REAL, i_res REAL, desig TEXT, note TEXT, imported_at TEXT, PRIMARY KEY(source, ext_id));
+CREATE TABLE IF NOT EXISTS ext_matches(cand_id TEXT, source TEXT, ext_id TEXT, da REAL, de REAL, di REAL, dmag REAL, dmag_kind TEXT,
+  chance REAL, n_cand INTEGER, n_ext INTEGER, strength TEXT, matched_at TEXT);
+CREATE INDEX IF NOT EXISTS ext_matches_c ON ext_matches(cand_id);
+CREATE TABLE IF NOT EXISTS ext_flags(cand_id TEXT, source TEXT, ext_id TEXT, kind TEXT, status TEXT, note TEXT, set_at TEXT,
+  PRIMARY KEY(cand_id, source, ext_id));
+"""
+
+
+def _decimals_half(s):
+    """Half of the last digit's unit in a number written as text ('23' -> 0.5, '0.08' -> 0.005)."""
+    s = (s or "").strip()
+    if not s:
+        return 0.0
+    d = len(s.split(".")[1]) if "." in s else 0
+    return 0.5 * 10.0 ** (-d)
+
+
+def ext_import(db, path, source=None, text=None):
+    """Import another team's list (CSV).  Formats:
+      objects:  id, status|st, a, e, i [, q, H, V, desig, note]  (OrbitSift registry, TESS list, any other team)
+      ALE evidence: id, ev ...  (the ALE candidates with their evidence flag; 'MPC' = reported to the MPC)
+    Returns messages."""
+    import io
+    raw = text if text is not None else Path(path).read_text(encoding="utf-8-sig", errors="replace")
+    rows = list(csv.DictReader(io.StringIO(raw)))
+    if not rows:
+        raise ValueError("empty file")
+    cols = {c.strip().lower(): c for c in rows[0].keys() if c}
+    get = lambda r, *names: next(((r.get(cols[n]) or "").strip() for n in names if n in cols), "")
+    now = utc_iso_now()
+    ids = [get(r, "id") for r in rows]
+    if "ev" in cols or "evidence" in cols and all(re.fullmatch(r"C\d+", i or "") for i in ids[:20]):
+        src = source or "ALE"
+        known = set(db.candidate_ids())
+        smap = EXT_SOURCES.get(src, {}).get("statuses", {})
+        n = unknown = 0
+        with db.lock:
+            db.x("DELETE FROM ext_flags WHERE source=? AND kind='stated'", (src,))
+            for r in rows:
+                cid, ev = get(r, "id"), get(r, "ev", "evidence")
+                st = smap.get(ev.upper()) or ("reported" if re.search(r"report|\bMPC\b", ev, re.I) else None)
+                if not st:
+                    continue
+                if cid not in known:
+                    unknown += 1
+                    continue
+                db.x("INSERT OR REPLACE INTO ext_flags(cand_id,source,ext_id,kind,status,note,set_at) VALUES (?,?,?,?,?,?,?)",
+                     (cid, src, cid, "stated", st, f"{src} evidence flag: {ev}", now))
+                n += 1
+            db.commit()
+        return [f"{src}: {n} candidates flagged as {', '.join(sorted(set(smap.values())) or ['reported'])}"
+                + (f" ({unknown} IDs not in your candidate list ignored)" if unknown else "")]
+    for need in ("id", "a", "e", "i"):
+        if need not in cols:
+            raise ValueError(f"column '{need}' missing: expected id, status, a, e, i [, q, H, V]")
+    if not source:
+        pre = (ids[0] or "").upper()
+        source = next((k for k, v in EXT_SOURCES.items() if k != "ALE" and pre.startswith(v["prefix"].upper())),
+                      Path(path).stem if path else "other")
+    smap = EXT_SOURCES.get(source, {}).get("statuses", {})
+    n, by = 0, {}
+    with db.lock:
+        db.x("DELETE FROM ext_objects WHERE source=?", (source,))
+        for r in rows:
+            eid = get(r, "id")
+            a, e, i = _f(get(r, "a")), _f(get(r, "e")), _f(get(r, "i"))
+            if not eid or a is None or e is None or i is None:
+                continue
+            rs = get(r, "status", "st")
+            st = smap.get(rs.upper()) or (rs.lower() if rs.lower() in EXT_STATUS else "listed")
+            by[st] = by.get(st, 0) + 1
+            db.x("INSERT OR REPLACE INTO ext_objects(source,ext_id,status,raw_status,a,e,i,q,H,V,a_res,e_res,i_res,desig,note,imported_at)"
+                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                 (source, eid, st, rs, a, e, i, _f(get(r, "q")), _f(get(r, "h")), _f(get(r, "v")),
+                  _decimals_half(get(r, "a")), _decimals_half(get(r, "e")), _decimals_half(get(r, "i")),
+                  get(r, "desig", "designation") or None, get(r, "note") or None, now))
+            n += 1
+        db.commit()
+    return [f"{source}: {n} objects imported (" + ", ".join(f"{v} {k}" for k, v in sorted(by.items())) + ")"] + ext_match(db)
+
+
+def _cand_shapes(db):
+    """Per candidate: a, e, i, H (the dataset's elements, else our fit) and 1-sigma of a, e, i from our fit."""
+    orbs = {o["cand_id"]: o for o in db.orbits()}
+    out = {}
+    for c in db.q("SELECT id, a, e, i, H, arc_years FROM candidates"):
+        a, e, i = c["a"], c["e"], c["i"]
+        o = orbs.get(c["id"])
+        sig = (0.0, 0.0, 0.0)
+        if o is not None:
+            try:
+                el = state_to_elements(o["x"])
+                if a is None or e is None or i is None:
+                    a, e, i = el["a"], el["e"], el["i"]
+                if o.get("cov") is not None and np.all(np.isfinite(o["cov"])):
+                    st = fd_steps(o["x"])
+                    base = np.array([el["a"], el["e"], el["i"]])
+                    J = np.zeros((3, 6))
+                    for k in range(6):
+                        ek = state_to_elements(o["x"] + np.eye(6)[k] * st[k])
+                        J[:, k] = (np.array([ek["a"], ek["e"], ek["i"]]) - base) / st[k]
+                    sig = tuple(np.sqrt(np.maximum(np.diag(J @ o["cov"] @ J.T), 0)))
+            except (ValueError, FloatingPointError, KeyError):
+                pass
+        if a is None or e is None or i is None or not (a > 0 and 0 <= e < 1):
+            continue
+        out[c["id"]] = dict(a=a, e=e, i=i, H=c["H"], sa=sig[0], se=sig[1], si=sig[2], arc=c["arc_years"],
+                            nosig=not any(sig))
+    return out
+
+
+def ext_match(db):
+    """Match every imported external object with the candidates by orbit shape; store the matches."""
+    C = _cand_shapes(db)
+    X = [dict(r) for r in db.q("SELECT * FROM ext_objects")]
+    if not C or not X:
+        return ["No match computed (no candidates with elements, or no external list)."]
+    cid = list(C)
+    ca, ce, ci = (np.array([C[k][f] for k in cid]) for f in ("a", "e", "i"))
+    sa, se, si = (np.nan_to_num(np.array([C[k][f] for k in cid]), nan=1e9) for f in ("sa", "se", "si"))
+    cH = np.array([np.nan if C[k]["H"] is None else C[k]["H"] for k in cid])
+    T = EXT_TOL
+
+    def win(x, a, sig=1.0):   # tolerance = rounding of their values + scalable part (base limit + n sigma of our orbit)
+        n = T["nsig"] * sig
+        return ((x["a_res"] or 0, max(T["a_min"], T["a_frac"] * a) + n * sa),
+                (x["e_res"] or 0, T["e"] + n * se), (x["i_res"] or 0, T["i"] + n * si))
+
+    def ok(x, di=0.0, da=0.0, scale=1.0, sig=1.0):
+        a, e, i = x["a"] * (1 + da), x["e"], x["i"] + di
+        (ra, wa), (re_, we), (ri, wi) = win(x, a, sig)
+        m = (np.abs(ca - a) <= ra + scale * wa) & (np.abs(ce - e) <= re_ + scale * we) & (np.abs(ci - i) <= ri + scale * wi)
+        if x.get("H") is not None:
+            m &= ~(np.abs(cH - x["H"]) > T["dH"])                  # unknown H passes
+        elif x.get("V") is not None:          # V - H = 5 log10(r * delta) + phase: allow the orbit's whole distance range
+            q = max(x["a"] * (1 - x["e"]), 2.0)
+            Q = x["a"] * (1 + x["e"])
+            lo = min(T["vh"][0], 5 * math.log10(q * (q - 1)) - 0.6)
+            hi = max(T["vh"][1], 5 * math.log10(Q * (Q + 1)) + 0.6)
+            vh = x["V"] - cH
+            m &= ~((vh < lo) | (vh > hi))
+        return m
+    pairs = []
+    for x in X:
+        m = ok(x)
+        if not m.any():
+            continue
+        m0 = ok(x, sig=0.0)       # the same test on the elements alone, without our fit's uncertainty
+        for j in np.where(m)[0]:
+            # how close the match is, as a fraction of the scalable window (rounding of their values excluded);
+            # the chance is then counted with the window shrunk to that closeness: a near-exact match scores better.
+            # Scored both with our fit's uncertainty and, if it passes, without it (a short arc's large sigma should not
+            # turn a near-exact agreement of the elements into a long shot); the better score is kept.
+            best = None
+            for sg in ((1.0, 0.0) if m0[j] else (1.0,)):
+                (ra, wa), (re_, we), (ri, wi) = win(x, x["a"], sg)
+                c_ = max(max(0.0, abs(ca[j] - x["a"]) - ra) / wa[j], max(0.0, abs(ce[j] - x["e"]) - re_) / we[j],
+                         max(0.0, abs(ci[j] - x["i"]) - ri) / wi[j])
+                sc = min(1.0, max(0.25, c_))
+                ch = float(np.mean([ok(x, scale=sc, sig=sg, **({"di": d} if k == "i" else {"da": d})).sum() for k, d in EXT_CONTROLS]))
+                rv = int(ok(x, scale=sc, sig=sg).sum())
+                if best is None or (ch, rv) < (best[0], best[2]):
+                    best = (ch, c_, rv)
+            chance, cl, rivals = best
+            sig_only = not m0[j]      # matches only thanks to our orbit's uncertainty
+            dm, dk = (cH[j] - x["H"], "dH") if x.get("H") is not None else ((x["V"] - cH[j], "V-H") if x.get("V") is not None else (None, None))
+            pairs.append(dict(cand_id=cid[j], source=x["source"], ext_id=x["ext_id"], da=float(ca[j] - x["a"]), de=float(ce[j] - x["e"]),
+                              di=float(ci[j] - x["i"]), dmag=None if dm is None or not np.isfinite(dm) else float(dm), dmag_kind=dk,
+                              chance=chance, closeness=float(cl), corrob=None,
+                              rivals=rivals, sig_only=bool(sig_only)))   # rivals: candidates at least as close to their object
+    nc, nx = {}, {}
+    for p in pairs:
+        nc[(p["source"], p["ext_id"])] = nc.get((p["source"], p["ext_id"]), 0) + 1
+        nx[(p["cand_id"], p["source"])] = nx.get((p["cand_id"], p["source"]), 0) + 1
+    now = utc_iso_now()
+    counts = {}
+    with db.lock:
+        db.x("DELETE FROM ext_matches")
+        for p in pairs:
+            p["n_cand"], p["n_ext"] = nc[(p["source"], p["ext_id"])], nx[(p["cand_id"], p["source"])]
+            p["strength"] = ("strong" if p["chance"] <= T["strong"] and p["rivals"] == 1 and p["n_ext"] == 1 else
+                             "probable" if p["chance"] <= T["probable"] else "weak")
+            cc = C[p["cand_id"]]
+            if p["sig_only"] and (p["rivals"] > 1 or p["n_ext"] > 1):   # only our orbit's uncertainty lets it in, and it is ambiguous
+                p["strength"] = "weak"
+            if cc["nosig"] and (cc["arc"] or 0) < 1.0:   # no fitted orbit to tell how uncertain a short arc's elements are:
+                p["strength"] = {"strong": "probable", "probable": "weak"}.get(p["strength"], p["strength"])   # one step down
+        # corroboration: two different lists whose objects agree with each other and both match this candidate only
+        objs = {(x["source"], x["ext_id"]): x for x in X}
+        byc = {}
+        for p in pairs:
+            byc.setdefault(p["cand_id"], []).append(p)
+        # the partner must pick this candidate unambiguously (no other candidate as close to it); its strength carries over
+        base = {id(p): p["strength"] for p in pairs}
+        rank = ["weak", "probable", "strong"]
+        for ps in byc.values():
+            for p in ps:
+                for q2 in ps:
+                    if q2["source"] == p["source"] or q2["rivals"] != 1 or base[id(q2)] == "weak":
+                        continue
+                    x1, x2 = objs[(p["source"], p["ext_id"])], objs[(q2["source"], q2["ext_id"])]
+                    if (abs(x1["a"] - x2["a"]) <= max(T["a_min"], T["a_frac"] * x1["a"]) + (x1["a_res"] or 0) + (x2["a_res"] or 0)
+                            and abs(x1["e"] - x2["e"]) <= T["e"] + (x1["e_res"] or 0) + (x2["e_res"] or 0)
+                            and abs(x1["i"] - x2["i"]) <= T["i"] + (x1["i_res"] or 0) + (x2["i_res"] or 0)):
+                        p["corrob"] = ((p["corrob"] + ", ") if p["corrob"] else "") + \
+                            (q2["ext_id"] if q2["ext_id"].startswith(q2["source"]) else f"{q2['source']} {q2['ext_id']}")
+                        # two independent lists agreeing on the same orbit: strong if each match is at least probable on its own
+                        p["strength"] = "strong" if base[id(p)] != "weak" else max(p["strength"], base[id(q2)], key=rank.index)
+        for p in pairs:
+            counts.setdefault(p["source"], {}).setdefault(p["strength"], 0)
+            counts[p["source"]][p["strength"]] += 1
+            db.x("INSERT INTO ext_matches(cand_id,source,ext_id,da,de,di,dmag,dmag_kind,chance,n_cand,n_ext,strength,matched_at,closeness,corrob,sig_only)"
+                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                 (p["cand_id"], p["source"], p["ext_id"], p["da"], p["de"], p["di"], p["dmag"], p["dmag_kind"], p["chance"],
+                  p["n_cand"], p["n_ext"], p["strength"], now, p["closeness"], p["corrob"], int(p["sig_only"])))
+        db.set_meta("ext_match_rule", EXT_MATCH_RULE)
+        db.commit()
+    return [f"Orbit-shape matches with {s}: " + ", ".join(f"{c[k]} {k}" for k in ("strong", "probable", "weak") if k in c)
+            for s, c in sorted(counts.items())] or ["No orbit-shape match with the external lists."]
+
+
+def ext_set(db, cid, source, ext_id, kind, status=None, note=None):
+    """kind: 'confirmed' (the same object), 'rejected' (not the same), or None to remove a manual decision."""
+    with db.lock:
+        if kind is None:
+            db.x("DELETE FROM ext_flags WHERE cand_id=? AND source=? AND ext_id=? AND kind IN ('confirmed','rejected')", (cid, source, ext_id))
+        else:
+            if status is None and kind == "confirmed":
+                r = db.q("SELECT status FROM ext_objects WHERE source=? AND ext_id=?", (source, ext_id))
+                status = r[0][0] if r else "listed"
+            db.x("INSERT OR REPLACE INTO ext_flags(cand_id,source,ext_id,kind,status,note,set_at) VALUES (?,?,?,?,?,?,?)",
+                 (cid, source, ext_id, kind, status, note, utc_iso_now()))
+        db.commit()
+
+
+def ext_summary(db):
+    """{cand_id: dict(entries=[...], credit, note)} - the other teams' claims on each candidate."""
+    objs = {(r["source"], r["ext_id"]): dict(r) for r in db.q("SELECT * FROM ext_objects")}
+    manual = {}
+    out = {}
+    for r in db.q("SELECT * FROM ext_flags"):
+        r = dict(r)
+        if r["kind"] in ("confirmed", "rejected"):
+            manual[(r["cand_id"], r["source"], r["ext_id"])] = r
+        if r["kind"] in ("stated", "confirmed"):
+            o = objs.get((r["source"], r["ext_id"]), {})
+            out.setdefault(r["cand_id"], []).append(dict(source=r["source"], ext_id=r["ext_id"], status=r["status"], kind=r["kind"],
+                                                         strength="stated" if r["kind"] == "stated" else "confirmed",
+                                                         note=r["note"], desig=o.get("desig")))
+    for r in db.q("SELECT * FROM ext_matches"):
+        r = dict(r)
+        man = manual.get((r["cand_id"], r["source"], r["ext_id"]))
+        if man and man["kind"] == "confirmed":
+            for e in out.get(r["cand_id"], []):
+                if e["source"] == r["source"] and e["ext_id"] == r["ext_id"]:
+                    e.update(match=r)
+            continue
+        o = objs.get((r["source"], r["ext_id"]), {})
+        out.setdefault(r["cand_id"], []).append(dict(source=r["source"], ext_id=r["ext_id"], status=o.get("status", "listed"),
+                                                     kind="rejected" if man else "match", strength=r["strength"], match=r,
+                                                     desig=o.get("desig"), note=o.get("note"), ext=o))
+    res = {}
+    for cid, es in out.items():
+        es.sort(key=lambda e: (e["kind"] == "rejected", {"confirmed": 0, "stated": 0, "strong": 1, "probable": 2, "weak": 3}.get(e["strength"], 4),
+                               -EXT_STATUS.get(e["status"], {}).get("rank", 0)))
+        live = [e for e in es if e["kind"] != "rejected" and e["strength"] in ("confirmed", "stated", "strong", "probable")]
+        credit, note = None, None
+        for e in live:
+            c = EXT_STATUS.get(e["status"], {}).get("credit")
+            if c and (credit is None or (credit == "at risk" and c == "taken")):
+                credit = c
+                note = (f"{e['source']} {e['ext_id']}" + (f" ({e['desig']})" if e.get("desig") else "") +
+                        f": {EXT_STATUS[e['status']]['text']}" +
+                        ("" if e["strength"] in ("confirmed", "stated") else f" - orbit-shape match, {e['strength']}") +
+                        (f", agrees with {e['match']['corrob']}" if (e.get("match") or {}).get("corrob") else ""))
+        res[cid] = dict(entries=es, credit=credit, note=note)
+    return res
+
+
+def ext_payload(db):
+    srcs = []
+    for s, n, by in [(r[0], r[1], None) for r in db.q("SELECT source, count(*) FROM ext_objects GROUP BY source")]:
+        st = {r[0]: r[1] for r in db.q("SELECT status, count(*) FROM ext_objects WHERE source=? GROUP BY status", (s,))}
+        srcs.append(dict(source=s, n=n, statuses=st, **{k: v for k, v in EXT_SOURCES.get(s, {}).items() if k != "statuses"},
+                         imported=db.q("SELECT max(imported_at) FROM ext_objects WHERE source=?", (s,))[0][0]))
+    for s, n in db.q("SELECT source, count(*) FROM ext_flags WHERE kind='stated' GROUP BY source"):
+        if not any(x["source"] == s for x in srcs):
+            srcs.append(dict(source=s, n=n, statuses={"reported": n}, flags_only=True,
+                             **{k: v for k, v in EXT_SOURCES.get(s, {}).items() if k != "statuses"}))
+    matched = {(r[0], r[1]) for r in db.q("SELECT source, ext_id FROM ext_matches")}
+    matched |= {(r[0], r[1]) for r in db.q("SELECT source, ext_id FROM ext_flags WHERE kind='confirmed'")}
+    unmatched = [dict(r) for r in db.q("SELECT source, ext_id, status, a, e, i, V, H FROM ext_objects ORDER BY source, ext_id")
+                 if (r[0], r[1]) not in matched]
+    return dict(sources=srcs, status=EXT_STATUS, tol=EXT_TOL, unmatched=unmatched,
+                short={k: v["short"] for k, v in EXT_SOURCES.items()})
+
+
+
 def opposition_mjd(mjd, ra_deg, dec_deg):
     """MJD of the opposition of the apparition containing each time (object at RA/Dec; ecliptic longitudes)."""
     m = np.atleast_1d(np.asarray(mjd, float))
@@ -3425,6 +3760,19 @@ def prior_flags(db):
         f.setdefault("credit", None)
     for cid, c in prior_credit(db).items():
         F(cid).update(credit=c["state"] if c["state"] not in ("ok",) else None, credit_note=c["note"])
+        F(cid).update(itf_credit=out[cid]["credit"], itf_credit_note=c["note"])
+    rank = {None: 0, "ok": 0, "yours": 1, "at risk": 2, "taken": 3}
+    for cid, x in ext_summary(db).items():
+        f = F(cid)
+        f["ext"] = [dict(source=e["source"], ext_id=e["ext_id"], status=e["status"], strength=e["strength"], desig=e.get("desig"),
+                         corrob=(e.get("match") or {}).get("corrob"))
+                    for e in x["entries"] if e["kind"] != "rejected" and e["strength"] != "weak"]
+        f["ext_weak"] = [dict(source=e["source"], ext_id=e["ext_id"], status=e["status"], desig=e.get("desig"))
+                         for e in x["entries"] if e["kind"] != "rejected" and e["strength"] == "weak"
+                         and not (e.get("match") or {}).get("sig_only")]   # not those that only our orbit's uncertainty lets in
+        f.update(ext_credit=x["credit"], ext_note=x["note"])
+        if x["credit"] and rank[x["credit"]] > rank[f.get("credit")]:
+            f.update(credit=x["credit"], credit_note=x["note"])
     return out
 
 
@@ -3435,6 +3783,9 @@ def prior_flag_text(f):
     t = []
     if f.get("known") in ("identified", "linked"):
         t.append(f"= {f['desig']}")
+    for e in f.get("ext") or []:
+        t.append(f"{EXT_SOURCES.get(e['source'], {}).get('short', e['source'])} {e['status']}"
+                 + ("" if e["strength"] in ("stated", "confirmed", "strong") else "?"))
     if f.get("credit") == "taken":
         t.append("credit taken?")
     elif f.get("credit") == "at risk":
@@ -3447,6 +3798,8 @@ def prior_flag_text(f):
 
 
 def prior_payload(db):
+    if db.get_meta("ext_match_rule") != EXT_MATCH_RULE and db.q("SELECT 1 FROM ext_objects LIMIT 1"):
+        ext_match(db)                 # matching rule changed since the lists were matched
     st = candidate_status(db)
     flags = prior_flags(db)
     known, itf, runs = {}, {}, {}
@@ -3459,18 +3812,19 @@ def prior_payload(db):
     for r in db.q("SELECT * FROM prior_runs"):
         runs.setdefault(r["cand_id"], {})[r["part"]] = dict(at=r["searched_at"], **json.loads(r["info"] or "{}"))
     credit = prior_credit(db)
+    ext = ext_summary(db)
     rows = []
     for cid in db.candidate_ids():
         s = st.get(cid, {})
         c = db.candidate(cid) or {}
         rows.append(dict(cid=cid, status=s.get("status", "open"), priority=bool(s.get("priority")), designation=c.get("designation"),
                          flags=flags.get(cid), known=known.get(cid, []), itf=itf.get(cid, []), runs=runs.get(cid, {}),
-                         credit=credit.get(cid)))
+                         credit=credit.get(cid), ext=ext.get(cid)))
     files = {}
     for k in ("known", "itf"):
         v = db.get_meta(f"prior_{k}_file")
         files[k] = json.loads(v) if v else None
-    return dict(rows=rows, flags=flags, files=files, colors=dict(PRIOR_COLORS, **{"credit " + k: v for k, v in CREDIT_COLORS.items()}), own=sorted(own_stations(db)),
+    return dict(rows=rows, flags=flags, files=files, external=ext_payload(db), colors=dict(PRIOR_COLORS, **{"credit " + k: v for k, v in CREDIT_COLORS.items()}), own=sorted(own_stations(db)),
                 object_url=MPC_OBJECT_URL, defaults=PRIOR_DEFAULTS,
                 last=db.q("SELECT max(searched_at) FROM prior_runs")[0][0])
 
@@ -4576,7 +4930,7 @@ th,td{padding:5px 6px;text-align:left;white-space:nowrap;border-bottom:1px solid
 th{position:sticky;top:0;background:var(--card);font-size:11px;color:var(--mut);font-weight:600;z-index:1;cursor:pointer}
 #tbl tbody tr{cursor:pointer}#tbl tbody tr:hover td{filter:brightness(.97)}
 #tbl tr.sel td{box-shadow:inset 0 2px 0 var(--acc),inset 0 -2px 0 var(--acc)}
-td.num,th.num{text-align:right}td.notes{white-space:normal;min-width:190px}
+td.num,th.num{text-align:right}td.notes{white-space:normal;min-width:190px}td.flags{white-space:normal;min-width:70px;max-width:230px}td.flags .mflag{display:inline-block;margin:1px 3px 1px 0;cursor:help}
 .pill{display:inline-block;border-radius:999px;padding:0 8px;font-size:11.5px;color:#fff;line-height:19px}
 .tag{display:inline-block;border:1px solid var(--line);border-radius:6px;padding:0 5px;margin:1px 2px 1px 0;font-size:11px;color:var(--mut);background:var(--card)}
 .bar{display:flex;height:16px;border-radius:8px;overflow:hidden;margin:6px 0 8px;background:var(--line)}
@@ -4661,6 +5015,7 @@ table.trk td{white-space:normal}
       <label class="chk"><input type="checkbox" id="onlypri"> ★ only</label>
       <label class="chk"><input type="checkbox" id="onlymine"> assigned to this station</label>
       <label class="chk" title="hide candidates the MPC search found as a known object, or with ITF tracklets from other stations that fit the orbit"><input type="checkbox" id="hidempc"> hide MPC matches</label>
+      <label class="chk" title="candidates also found by other searches (OrbitSift, TESS, the ALE status flags): import the lists in the MPC search tab">Other lists <select id="extf"><option value="">any</option><option value="in">in another list</option><option value="taken">claimed or maybe claimed</option><option value="risk">race (team will submit)</option><option value="won">race won</option><option value="none">in no other list</option><option value="hide">hide claimed</option></select></label>
       <label class="chk"><input type="checkbox" id="showall"> include too faint / not observable</label>
       <input id="filter" placeholder="filter…" style="width:150px"><span id="count" class="mut small"></span></div>
     <div class="tablewrap"><table id="tbl"><thead></thead><tbody></tbody></table></div>
@@ -4678,7 +5033,7 @@ table.trk td{white-space:normal}
       <label class="chk" title="attempted, not found, clouded out"><input type="checkbox" class="obk" value="failed" checked> <span class="dot" style="background:#f59e0b"></span>failed attempts</label>
       <label class="chk"><input type="checkbox" class="obk" value="planned"> <span class="dot" style="background:#3b82f6"></span>planned</label>
       <select id="obstn" title="station"><option value="">all stations</option></select>
-      <input id="obq" placeholder="filter: candidate, observer, notes…" style="width:200px">
+      <input id="obq" placeholder="filter: candidate, observer, notes, other list…" style="width:200px">
       <select id="obsort" title="order of the candidates"><option value="cid">by candidate</option><option value="last">most recent first</option><option value="first">first observed first</option></select>
       <button class="ghost" id="obexp" title="expand / collapse all">expand all</button>
       <button class="ghost" id="obcsv" title="download the rows shown as a CSV file">CSV</button><span id="obnote" class="small mut"></span></div>
@@ -4691,7 +5046,7 @@ table.trk td{white-space:normal}
       <label class="chk rw" title="search the ITF only in the years where the predicted 1σ uncertainty is at most this (short arcs: only near their arc)">ITF where 1σ ≤ <input id="prsig" type="number" min="0.5" max="45" step="0.5" style="width:52px"> ′</label>
       <label class="chk"><input type="checkbox" id="prall"> show candidates without matches</label>
       <button class="ghost rw" id="prpurge" title="delete the stored results (of the candidates in the box, or all)">Clear results…</button><span id="prnote" class="small mut"></span></div>
-      <div id="prfiles" class="small mut prfiles"></div><div id="prjob"></div>
+      <div id="prfiles" class="small mut prfiles"></div><div id="prunm" class="small" hidden></div><div id="prjob"></div>
       <div class="tablewrap"><table id="prtbl"><thead></thead><tbody></tbody></table></div></div>
   </section>
   <aside>
@@ -4797,7 +5152,7 @@ function staticApi(p,body){
   case '/api/progress':return S.progress;
   case '/api/wamo':return S.wamo||{candidates:[],colors:{},last:null};
   case '/api/obslog':return S.obslog||{groups:[],statuses:[],colors:{},outcome_colors:{},wamo_colors:{}};
-  case '/api/prior':return S.prior||{rows:[],flags:{},files:{},colors:{},own:[],last:null};
+  case '/api/prior':return S.prior||{rows:[],flags:{},files:{},colors:{},own:[],last:null,external:{sources:[],status:{},short:{},unmatched:[]}};
   case '/api/prior/status':return {running:false};
   case '/api/plan':if(!(S.plans[site]||{})[date]&&ephInRange(date)&&S.sites[site])return jsPlan(site,date);
    return need((S.plans[site]||{})[date],`The night of ${date} at ${site}`);
@@ -4851,6 +5206,7 @@ async function init(){
  $('#rank').onchange=()=>{LS.set('tt_rank',$('#rank').value);sortKey=null;renderTable()};
  $('#showall').onchange=renderTable;$('#filter').oninput=renderTable;$('#onlypri').onchange=renderTable;$('#onlymine').onchange=renderTable;
  $('#hidempc').checked=LS.get('tt_hidempc')=='1';$('#hidempc').onchange=()=>{LS.set('tt_hidempc',$('#hidempc').checked?'1':'0');renderTable();if(PROM)renderPromising()};
+ $('#extf').value=LS.get('tt_extf')||'';$('#extf').onchange=()=>{LS.set('tt_extf',$('#extf').value);renderTable();if(PROM)renderPromising()};
  document.querySelectorAll('.obk').forEach(c=>{const v=LS.get('tt_obk_'+c.value);if(v!=null)c.checked=v=='1';c.onchange=()=>{LS.set('tt_obk_'+c.value,c.checked?'1':'0');renderObs()}});
  $('#obstn').onchange=renderObs;$('#obq').oninput=renderObs;$('#obsort').value=LS.get('tt_obsort')||'cid';$('#obsort').onchange=()=>{LS.set('tt_obsort',$('#obsort').value);renderObs()};
  $('#obexp').onclick=()=>{const G=obsGroups();const all=G.every(g=>!OBCLOSED.has(g.cid));G.forEach(g=>all?OBCLOSED.add(g.cid):OBCLOSED.delete(g.cid));renderObs()};$('#obcsv').onclick=obsCSV;
@@ -4878,15 +5234,15 @@ async function loadMPC(){try{WAMO=await api('/api/wamo')}catch(e){$('#wamonote')
 function wbadge(ch){const st=ch?ch.state:'unchecked',c=(WAMO&&WAMO.colors[st])||'#9aa0a6';return `<span class="pill" style="background:${c}">${esc(st.replace('_',' '))}</span>`}
 function renderMPC(){const W=WAMO;if(!W)return;const n=W.candidates.reduce((a,g)=>a+g.entries.length,0);
  $('#wamonote').innerHTML=n?`${n} logged tracklet${n==1?'':'s'} for ${W.candidates.length} candidate${W.candidates.length==1?'':'s'} · last WAMO check: ${W.last?esc(W.last.replace('T',' ').slice(0,16))+' UTC':'never'}`:'No tracklets logged yet: use “Log tracklet…” with the lines you sent to the MPC.';
- $('#mtbl thead').innerHTML='<tr>'+['Candidate','Night','Stn','Obs','MPC state','Summary','MPC designation','Reference','Checked (UTC)',''].map(h=>`<th>${h}</th>`).join('')+'</tr>';
+ $('#mtbl thead').innerHTML='<tr>'+['Candidate','Flags','Night','Stn','Obs','MPC state','Summary','MPC designation','Reference','Checked (UTC)',''].map(h=>`<th>${h}</th>`).join('')+'</tr>';
  let h='';for(const g of W.candidates){const c=COLORS[g.status]||'#888';g.entries.forEach((e,i)=>{const ch=e.check||{};
   const des=i==0?`${g.designation?esc(g.designation):''}${g.suggested&&g.suggested!==g.designation?`<div class="small">MPC: <b>${esc(g.suggested)}</b> <button class="ghost rw" style="padding:0 6px" onclick="setDesig('${esc(g.cid)}','${esc(g.suggested)}')">record</button></div>`:''}`:'';
-  h+=`<tr style="background:${tint(c,.10)};box-shadow:inset 4px 0 0 ${c}"><td>${i==0?`<a style="cursor:pointer" onclick="openCand('${esc(g.cid)}')"><b>${esc(g.cid)}</b></a>${g.priority?' ★':''} ${pill(g.status)}`:''}</td>
+  h+=`<tr style="background:${tint(c,.10)};box-shadow:inset 4px 0 0 ${c}"><td>${i==0?`<a style="cursor:pointer" onclick="openCand('${esc(g.cid)}')"><b>${esc(g.cid)}</b></a>${g.priority?' ★':''} ${pill(g.status)}`:''}</td><td class="flags">${i==0?flagsCell(g.cid)+(extNotes(g.cid).length?`<div class="small mut" style="white-space:normal;max-width:320px">${esc(extNotes(g.cid).join(' · '))}</div>`:''):''}</td>
   <td>${esc(e.night)}</td><td>${esc(e.station)}</td><td class="num">${e.n_lines}</td><td>${wbadge(e.check)}</td><td style="white-space:normal;min-width:180px">${esc(ch.summary||'not checked yet')}</td>
   <td>${des}</td><td>${esc(ch.ref||'')}</td><td class="small">${esc((ch.queried_at||'').replace('T',' ').slice(0,16))}</td>
   <td style="white-space:nowrap"><button class="ghost small" style="padding:0 5px" onclick="toggleW('${e.uuid}')" title="per-observation WAMO messages">${WOPEN.has(e.uuid)?'▾':'▸'}</button><button class="ghost small" style="padding:0 5px;margin-left:3px" title="copy the tracklet lines (to paste in the WAMO web form)" onclick="copyLines('${e.uuid}')">⧉</button></td></tr>`;
-  if(WOPEN.has(e.uuid))h+=`<tr><td></td><td colspan="9"><div style="overflow-x:auto;max-width:860px"><pre class="small" style="margin:4px 0">${e.obs.length?e.obs.map(o=>esc(o.obs80)+'\n    → '+esc(o.text||o.status||'')).join('\n'):esc(e.tracklet)+'\n    → no WAMO result stored'}</pre></div></td></tr>`})}
- $('#mtbl tbody').innerHTML=h||`<tr><td colspan="10" class="empty">No tracklets logged yet.</td></tr>`}
+  if(WOPEN.has(e.uuid))h+=`<tr><td></td><td colspan="10"><div style="overflow-x:auto;max-width:860px"><pre class="small" style="margin:4px 0">${e.obs.length?e.obs.map(o=>esc(o.obs80)+'\n    → '+esc(o.text||o.status||'')).join('\n'):esc(e.tracklet)+'\n    → no WAMO result stored'}</pre></div></td></tr>`})}
+ $('#mtbl tbody').innerHTML=h||`<tr><td colspan="11" class="empty">No tracklets logged yet.</td></tr>`}
 const WCOL={published:'#10b981',identified:'#14b8a6',processing:'#3b82f6',itf:'#f59e0b',problem:'#dc2626',not_found:'#8a8f98',other:'#6b7280'};
 function wbadge2(ch){return `<span class="pill" style="background:${WCOL[ch.state]||'#888'}">${esc((ch.state||'').replace('_',' '))}</span>`}
 function toggleW(u){WOPEN.has(u)?WOPEN.delete(u):WOPEN.add(u);renderMPC()}
@@ -4905,7 +5261,7 @@ async function loadObs(){try{OBS=await api('/api/obslog')}catch(e){$('#obnote').
 function obsFilter(){const k=new Set([...document.querySelectorAll('.obk')].filter(c=>c.checked).map(c=>c.value)),stn=$('#obstn').value,q=$('#obq').value.trim().toLowerCase();
  return e=>k.has(e.outcome)&&(!stn||e.station==stn)}
 function obsGroups(){if(!OBS)return[];const F=obsFilter(),q=$('#obq').value.trim().toLowerCase();
- let G=OBS.groups.map(g=>{const cidHit=!q||g.cid.toLowerCase().includes(q)||(g.designation||'').toLowerCase().includes(q);
+ let G=OBS.groups.map(g=>{const cidHit=!q||g.cid.toLowerCase().includes(q)||(g.designation||'').toLowerCase().includes(q)||extText(g.cid).toLowerCase().includes(q);
   const es=g.entries.filter(F).filter(e=>cidHit||[e.observer,e.notes,e.station,e.night].some(x=>(x||'').toLowerCase().includes(q)));return Object.assign({},g,{shown:es})}).filter(g=>g.shown.length);
  const o=$('#obsort').value;if(o=='last')G.sort((a,b)=>(b.shown[b.shown.length-1].night||'').localeCompare(a.shown[a.shown.length-1].night||''));
  else if(o=='first')G.sort((a,b)=>(a.shown[0].night||'').localeCompare(b.shown[0].night||''));return G}
@@ -4918,7 +5274,7 @@ function renderObs(){if(!OBS)return;const G=obsGroups(),OC=OBS.outcome_colors,nE
   h+=`<div class="obgrp" style="border-left:4px solid ${c}"><div class="obhead" onclick="obToggle('${esc(g.cid)}')" style="background:${tint(c,.10)}">
    <span class="obtw">${open?'▾':'▸'}</span> <b>${esc(g.cid)}</b>${g.priority?' ★':''} ${pill(g.status)}${mpcBadge(g.cid)}${g.designation?` <span class="small mut">${esc(g.designation)}</span>`:''}
    <span class="small" style="margin-left:10px">${Object.entries(cnt).map(([k,v])=>`<span class="dot" style="background:${OC[k]}"></span>${v} ${OUTLBL[k]}`).join(' · ')}</span>
-   <span class="small mut" style="margin-left:10px">${esc(g.shown[0].night||'')}${g.shown.length>1?' → '+esc(g.shown[g.shown.length-1].night||''):''} · ${esc([...new Set(g.shown.map(e=>e.station))].join(', '))}${g.nights?` · ${g.nights} night${g.nights==1?'':'s'} reported`:''}${g.seen>g.nights?` · ${g.seen-g.nights} more night${g.seen-g.nights==1?'':'s'} seen, not reported`:''}</span>
+   <span class="small mut" style="margin-left:10px">${esc(g.shown[0].night||'')}${g.shown.length>1?' → '+esc(g.shown[g.shown.length-1].night||''):''} · ${esc([...new Set(g.shown.map(e=>e.station))].join(', '))}${g.nights?` · ${g.nights} night${g.nights==1?'':'s'} reported`:''}${g.seen>g.nights?` · ${g.seen-g.nights} more night${g.seen-g.nights==1?'':'s'} seen, not reported`:''}</span>${extNotes(g.cid).length?`<span class="small" style="margin-left:10px">${esc(extNotes(g.cid).join(' · '))}</span>`:''}
    <a class="small" style="margin-left:auto;cursor:pointer" onclick="event.stopPropagation();openCand('${esc(g.cid)}')">details ›</a></div>`;
   if(open){h+=`<table class="small obt"><tr><th>Night (UT)</th><th>Stn</th><th>Observer</th><th>Outcome</th><th class="num">Mag</th><th class="num" title="limiting magnitude">Lim</th><th class="num" title="positions measured">Pos.</th><th title="what the MPC did with the tracklet (WAMO, tab MPC status)">MPC</th><th>Notes</th><th></th></tr>`;
    for(const e of g.shown){const W=e.wamo,wc=W?(OBS.wamo_colors[W.state]||'#888'):null,tk=e.uuid&&OBTRK.has(e.uuid);
@@ -4936,8 +5292,9 @@ function obToggle(c){OBCLOSED.has(c)?OBCLOSED.delete(c):OBCLOSED.add(c);renderOb
 function obTrk(u){OBTRK.has(u)?OBTRK.delete(u):OBTRK.add(u);renderObs()}
 async function obEdit(cid,u){await openCand(cid);openLogEdit(u)}
 function obsCSV(){const G=obsGroups(),q=v=>{v=v==null?'':String(v);return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v};
- const L=[['candidate','status','night_ut','station','observer','outcome','log_status','mag','lim_mag','positions','mpc_state','notes'].join(',')];
- G.forEach(g=>g.shown.forEach(e=>L.push([g.cid,g.status,e.night,e.station,e.observer,OUTLBL[e.outcome],e.status,e.mag,e.lim_mag,e.n_pos,e.wamo?e.wamo.state:'',e.notes].map(q).join(','))));
+ const L=[['candidate','status','other_lists','night_ut','station','observer','outcome','log_status','mag','lim_mag','positions','mpc_state','notes'].join(',')];
+ const xl=c=>{const g=extOf(c);return g?g.ext.map(e=>`${e.source} ${e.ext_id}${e.desig?' = '+e.desig:''} (${e.status}${['stated','confirmed','strong'].includes(e.strength)?'':', '+e.strength})`).join('; '):''};
+ G.forEach(g=>g.shown.forEach(e=>L.push([g.cid,g.status,xl(g.cid),e.night,e.station,e.observer,OUTLBL[e.outcome],e.status,e.mag,e.lim_mag,e.n_pos,e.wamo?e.wamo.state:'',e.notes].map(q).join(','))));
  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([L.join('\n')+'\n'],{type:'text/csv'}));a.download='tnotrack_observations.csv';document.body.appendChild(a);a.click();a.remove()}
 let PRIOR=null,PFLAGS={},PPOLL=null,PWAS=false,PFOCUS=new Set();const POPEN=new Set();
 const mpcLink=d=>`<a href="${(PRIOR&&PRIOR.object_url)||'https://minorplanetcenter.net/db_search/show_object?object_id='}${encodeURIComponent(d)}" target="_blank" rel="noopener" title="the object at the MPC">${esc(d)}</a>`;
@@ -4948,6 +5305,9 @@ async function loadPrior(){try{PRIOR=await api('/api/prior');PFLAGS=PRIOR.flags|
 function priorFiles(){const P=PRIOR,K=P.files.known,I=P.files.itf,fd=s=>esc((s||'').slice(0,16).replace('T',' '));
  return `<span><b>Known orbits:</b> ${K?`${(K.n_orbits||0).toLocaleString()} from ${esc((K.path||'').split(/[\\/]/).pop())}${K.mtime?' ('+fd(K.mtime)+' UTC)':''}`:'not downloaded yet (MPC Distant.txt: TNOs, Centaurs, SDOs)'}</span>
  <span><b>ITF:</b> ${I?`${(I.n_lines||0).toLocaleString()} lines, ${(I.n_tracklets||0).toLocaleString()} tracklets, ${(I.n_kept||0).toLocaleString()} moving ≤ ${I.max_rate}″/h kept · file ${fd((I.source_info||{}).mtime)} UTC`:'not downloaded yet (itf.txt.gz, a few hundred MB)'}</span>
+ <span><b>Other searches:</b> ${(P.external.sources||[]).length?P.external.sources.map(x=>`${esc(x.source)} ${x.n}`+(x.statuses?' ('+Object.entries(x.statuses).map(([k,v])=>v+' '+k).join(', ')+')':'')).join(' · '):'none imported'}
+  ${RO?'':` <a style="cursor:pointer" onclick="extImport()" title="CSV with id, status, a, e, i [, q, H, V] (OrbitSift registry, TESS list...), or ALE's list with its evidence flags (id, ev)">import a list…</a> · <a style="cursor:pointer" onclick="extRematch()">re-match</a>`}
+  ${(P.external.unmatched||[]).length?` · <a style="cursor:pointer" onclick="$('#prunm').hidden=!$('#prunm').hidden">${P.external.unmatched.length} of their objects match none of ours</a>`:''}</span>
  <span title="tracklets from these stations are listed but do not flag a candidate (configured stations, stations in the log and in your imported astrometry)"><b>Your stations:</b> ${P.own.length?P.own.map(esc).join(', '):'none'}</span>`}
 function priorSummary(r){const g=r.flags||{},k=r.known.find(x=>x.kind=='identified'||x.kind=='linked'),R=r.runs||{},u=r.known.find(x=>x.kind=='unchecked');
  const kn=k?`${pbadge(k.kind,k.kind,KTIP[k.kind])} ${mpcLink(k.desig)} <span class="small mut">${k.kind=='linked'?`joint orbit fit: candidate ${f(k.link_rms,2)}″ rms with ${k.n_mpc_obs} MPC observations`:`rms ${f(k.rms,k.rms<100?1:0)}″`} · U=${esc(k.U||'?')} · ${k.nobs} obs, ${k.nopp} opp., ${esc(k.arc||'')}</span>`:
@@ -4958,27 +5318,38 @@ function priorSummary(r){const g=r.flags||{},k=r.known.find(x=>x.kind=='identifi
  return {kn,it}}
 function boxIds(){return ($('#prcand').value||'').split(/[\s,;]+/).filter(Boolean).map(c=>c.toUpperCase())}
 function renderPrior(){const P=PRIOR;if(!P)return;$('#prfiles').innerHTML=priorFiles();
- const has=r=>r.known.some(x=>x.kind=='identified'||x.kind=='linked'||x.kind=='unchecked')||r.itf.length,all=$('#prall').checked,ids=RO?[]:boxIds();
+ const U=P.external.unmatched||[];$('#prunm').innerHTML=U.length?`<table class="small prd"><tr><th>List</th><th>Object</th><th>Status</th><th class="num">a</th><th class="num">e</th><th class="num">i</th><th class="num">V</th><th class="num">H</th></tr>`+U.map(u=>`<tr><td>${esc(u.source)}</td><td>${esc(u.ext_id)}</td><td>${esc(u.status)}</td><td class="num">${f(u.a,2)}</td><td class="num">${f(u.e,3)}</td><td class="num">${f(u.i,1)}</td><td class="num">${u.V==null?'':f(u.V,1)}</td><td class="num">${u.H==null?'':f(u.H,1)}</td></tr>`).join('')+'</table>':'';
+ const has=r=>r.known.some(x=>x.kind=='identified'||x.kind=='linked'||x.kind=='unchecked')||r.itf.length||(r.ext&&r.ext.entries.some(e=>e.kind!='rejected')),all=$('#prall').checked,ids=RO?[]:boxIds();
  const rows=P.rows.filter(r=>ids.length?ids.includes(r.cid.toUpperCase()):(all||has(r)||PFOCUS.has(r.cid))),nS=P.rows.filter(r=>r.runs&&(r.runs.known||r.runs.itf)).length,nH=P.rows.filter(has).length;
  $('#prnote').innerHTML=(ids.length?`<b>Showing ${esc(ids.join(', '))} only</b> (empty the box to see all) · `:'')+(P.last?`${nS} candidates searched · ${nH} with a match · last search ${esc(P.last.replace('T',' ').slice(0,16))} UTC`:'Not searched yet.'+(RO?'':' Press <b>Search the MPC</b>: the first run downloads the files (the ITF is large) and may take several minutes.'));
- $('#prtbl thead').innerHTML='<tr>'+['Candidate','Known MPC object','ITF · other stations','ITF · yours / team','Discovery credit','Searchable','Searched (UTC)',''].map(h=>`<th>${h}</th>`).join('')+'</tr>';
+ $('#prtbl thead').innerHTML='<tr>'+['Candidate','Known MPC object','ITF · other stations','ITF · yours / team','Other searches','Discovery credit','Searchable','Searched (UTC)',''].map(h=>`<th>${h}</th>`).join('')+'</tr>';
  let h='';for(const r of rows){const c=COLORS[r.status]||'#888',S=priorSummary(r),R=r.runs||{},I=R.itf||{};
   const own=r.itf.filter(x=>x.kind=='own').length,team=r.itf.filter(x=>x.kind=='dataset').length;
   const sp=I.searchable?`${esc(I.searchable[0].slice(0,4))}–${esc(I.searchable[1].slice(0,4))}${I.searchable_frac<0.999?` <span class="small mut">(${Math.round(100*I.searchable_frac)}%)</span>`:''}`:(I.timeout?`<span class="warn small" title="stopped after the time limit">timed out</span>`:I.too_uncertain?`<span class="warn small" title="the predicted 1σ exceeds ${f((I.max_sigma||300)/60,1)}′ at every ITF epoch">too uncertain</span>`:'');
   h+=`<tr style="background:${tint(c,.10)};box-shadow:inset 4px 0 0 ${c}${PFOCUS.has(r.cid)?';outline:2px solid var(--acc)':''}"><td style="white-space:nowrap"><a style="cursor:pointer" onclick="openCand('${esc(r.cid)}')"><b>${esc(r.cid)}</b></a>${r.priority?' ★':''} ${pill(r.status)}${r.designation?`<div class="small mut">${esc(r.designation)}</div>`:''}</td>
-  <td style="white-space:normal;min-width:220px">${S.kn}</td><td style="min-width:150px">${S.it}</td><td class="small">${own||team?`${own?own+' yours':''}${own&&team?' · ':''}${team?team+' team':''}`:''}</td><td style="white-space:normal;min-width:120px">${creditCell(r)}</td>
+  <td style="white-space:normal;min-width:220px">${S.kn}</td><td style="min-width:150px">${S.it}</td><td class="small">${own||team?`${own?own+' yours':''}${own&&team?' · ':''}${team?team+' team':''}`:''}</td><td style="white-space:normal;min-width:130px">${extCell(r)}</td><td style="white-space:normal;min-width:120px">${creditCell(r)}</td>
   <td title="years in which the predicted position was known well enough to search the ITF (1σ ≤ ${f((I.max_sigma||300)/60,1)}′)">${sp}</td><td class="small">${esc(((R.itf||R.known||{}).at||'').replace('T',' ').slice(0,16))}</td>
-  <td style="white-space:nowrap">${r.known.length||r.itf.length?`<button class="ghost small" style="padding:0 6px" onclick="togglePr('${esc(r.cid)}')" title="all matches">${POPEN.has(r.cid)?'▾':'▸'}</button>`:''}<button class="ghost small rw" style="padding:0 6px;margin-left:3px" onclick="runPrior('${esc(r.cid)}')" title="search the MPC again for ${esc(r.cid)} only">↻</button></td></tr>`;
-  if(POPEN.has(r.cid))h+=`<tr><td></td><td colspan="7">${priorDetails(r)}</td></tr>`}
- $('#prtbl tbody').innerHTML=h||`<tr><td colspan="8" class="empty">${P.last?'No candidate has a known-object or ITF match. Tick “show candidates without matches” to see them all.':'Nothing searched yet.'}</td></tr>`}
+  <td style="white-space:nowrap">${r.known.length||r.itf.length||(r.ext&&r.ext.entries.length)?`<button class="ghost small" style="padding:0 6px" onclick="togglePr('${esc(r.cid)}')" title="all matches">${POPEN.has(r.cid)?'▾':'▸'}</button>`:''}<button class="ghost small rw" style="padding:0 6px;margin-left:3px" onclick="runPrior('${esc(r.cid)}')" title="search the MPC again for ${esc(r.cid)} only">↻</button></td></tr>`;
+  if(POPEN.has(r.cid))h+=`<tr><td></td><td colspan="8">${priorDetails(r)}</td></tr>`}
+ $('#prtbl tbody').innerHTML=h||`<tr><td colspan="9" class="empty">${P.last||P.external.sources.length?'No candidate has a known-object or ITF match. Tick “show candidates without matches” to see them all.':'Nothing searched yet.'}</td></tr>`}
 const CRTIP={taken:'an opposition before yours has two nights of ITF tracklets: it is the discovery opposition, and the first submitter there gets the credit',
  'at risk':'two nights at an earlier opposition but not all confirmed, or an ITF tracklet before yours at your own opposition',yours:'the earliest two-night opposition is from your own stations',ok:'no earlier opposition with two nights of ITF tracklets'};
-function creditCell(r){const c=r.credit;if(!c)return '';const C=(PRIOR&&PRIOR.colors)||{};
+function creditCell(r){const x=r.ext,C=(PRIOR&&PRIOR.colors)||{};
+ if(x&&x.credit&&(!r.credit||x.credit=='taken'||r.credit.state=='ok'))return `<span class="mflag" style="margin-left:0;background:${C['credit '+x.credit]||'#888'}" title="another team's report: the first report received gets the credit">${esc(x.credit=='taken'?'likely taken':x.credit)}</span><div class="small">${esc(x.note||'')}</div>`;
+ const c=r.credit;if(!c)return '';
  return `<span class="mflag" style="margin-left:0;background:${C['credit '+c.state]||'#888'}" title="${esc(CRTIP[c.state]||'')}">${esc(c.state=='taken'?'likely taken':c.state)}</span>${c.state!='ok'?`<div class="small">${esc(c.note)}</div>`:''}`}
+function extCell(r){const x=r.ext;if(!x)return '';const live=x.entries.filter(e=>e.kind!='rejected');
+ const g={ext:live.filter(e=>e.strength!='weak')};let h=extBadges(g,99);const w=live.filter(e=>e.strength=='weak').length,rj=x.entries.length-live.length;
+ if(w)h+=` <span class="small mut" title="orbit-shape matches too likely to be chance: see ▸">${w} weak</span>`;if(rj)h+=` <span class="small mut">${rj} rejected</span>`;return h}
+async function extSet(cid,src,id,kind){try{await api('/api/ext/set',{cand:cid,source:src,ext_id:id,kind});await loadPrior();renderTable();if(PROM)renderPromising();if(OBS)renderObs();if(SEL==cid&&$('#drawer').classList.contains('open'))openCand(cid)}catch(e){toast(e.message,true)}}
+function extImport(){const i=document.createElement('input');i.type='file';i.accept='.csv,text/csv';i.onchange=async()=>{const f=i.files[0];if(!f)return;
+ try{const r=await api('/api/ext/import',{text:await f.text()});toast(r.messages.join(' · '));await loadPrior();renderTable()}catch(e){toast(e.message,true)}};i.click()}
+async function extRematch(){try{const r=await api('/api/ext/match',{});toast(r.messages.join(' · '));await loadPrior();renderTable()}catch(e){toast(e.message,true)}}
 function togglePr(c){POPEN.has(c)?POPEN.delete(c):POPEN.add(c);renderPrior()}
 function priorDetails(r){let h='';
  if(r.known.length)h+=`<table class="small prd"><tr><th>Known object</th><th>Result</th><th class="num">rms″</th><th class="num">Offset RA*/Dec″</th><th class="num" title="rms after removing a constant offset and a linear drift: small = same motion (parallax loop), the known orbit may just be poor">Shape rms″</th><th class="num" title="Southworth–Hawkins orbital similarity (relative q)">D</th><th>U</th><th>Obs / opp / arc</th><th title="years between the candidate’s positions and the known object’s observed arc (0 = inside it, where the known orbit is reliable)">Gap yr</th><th>Last obs</th><th class="num">a / e / i</th><th class="num">H</th><th>Joint fit with the MPC observations</th></tr>`+
   r.known.map(k=>`<tr><td>${mpcLink(k.desig)}</td><td>${pbadge(k.kind,k.kind,KTIP[k.kind])}</td><td class="num">${f(k.rms,k.rms<100?1:0)}</td><td class="num">${f(k.off_ra,0)} / ${f(k.off_dec,0)}</td><td class="num">${f(k.rms_dm,1)}</td><td class="num">${k.dsh==null?'–':f(k.dsh,3)}</td><td>${esc(k.U||'')}</td><td>${k.nobs} / ${k.nopp} / ${esc(k.arc||'')}</td><td class="num">${k.gap_yr==null?'–':f(k.gap_yr,1)}</td><td>${esc(k.last_obs||'')}</td><td class="num">${f(k.a,1)} / ${f(k.e,2)} / ${f(k.i,1)}°</td><td class="num">${f(k.H,1)}</td><td style="white-space:normal;min-width:200px">${esc(k.link_note||'')}</td></tr>`).join('')+'</table>';
+ h+=extTable(r);
  if(r.credit&&r.credit.oppositions.length)h+=`<table class="small prd" style="margin-top:6px"><tr><th title="opposition of the apparition">Opposition</th><th class="num">ITF tracklets</th><th class="num" title="groups more than 12 h apart (all / confirmed)">Nights (all / confirmed)</th><th>Stations</th><th>First</th><th></th></tr>`+
   r.credit.oppositions.map(o=>`<tr><td>${esc(o.opposition)}</td><td class="num">${o.n}</td><td class="num${o.confirmed_nights>=2?' warn':''}">${o.nights} / ${o.confirmed_nights}</td><td>${esc(o.stations.join(', '))}</td><td>${esc(o.first)} ${esc(o.first_stn)}</td><td class="small mut">${o.current?'your opposition':''}</td></tr>`).join('')+'</table>';
  if(r.itf.length)h+=`<table class="small prd" style="margin-top:6px"><tr><th>Date (UT)</th><th>Stn</th><th>trkSub</th><th>Kind</th><th class="num">N</th><th class="num">Span</th><th class="num">Mag</th><th class="num" title="tracklet minus prediction, east/north">Offset″</th><th class="num" title="Mahalanobis distance in the predicted uncertainty ellipse">σ</th><th class="num">1σ″</th><th class="num">Rate ″/h (pred.)</th><th class="num" title="tracklet magnitude converted roughly to V, minus predicted V">ΔV</th><th>Refit check</th></tr>`+
@@ -4987,6 +5358,24 @@ function priorDetails(r){let h='';
   <td class="num">${x.rate==null?'–':f(x.rate,2)} (${f(x.pred_rate,2)})</td><td class="num${x.dmag!=null&&Math.abs(x.dmag)>1.5?' warn':''}">${x.dmag==null?'–':sgn(x.dmag)}</td><td style="white-space:normal;min-width:180px">${esc(x.verify_note||'')}</td></tr>
   <tr><td colspan="13"><pre class="small" style="margin:0 0 4px">${esc(x.lines||'')}</pre></td></tr>`).join('')+'</table>';
  return h||'<span class="mut">no match</span>'}
+function extTable(r){if(!(r.ext&&r.ext.entries.length))return '';const X=PRIOR.external,ST=X.status,SRC=Object.fromEntries((X.sources||[]).map(x=>[x.source,x]));
+ return `<table class="small prd" style="margin-top:6px"><tr><th>Other search</th><th>Object</th><th>Status</th><th>How</th><th class="num" title="their published a / e / i">Theirs a / e / i</th><th class="num" title="candidate minus theirs">Δa au</th><th class="num">Δe</th><th class="num">Δi °</th><th class="num" title="ΔH, or their V minus our H">mag</th><th class="num" title="expected number of candidates matching this closely by chance (control: their orbit shifted in i or a)">chance</th><th class="num" title="candidates matching their object / their objects matching this candidate">mult.</th><th></th></tr>`+
+  r.ext.entries.map(e=>{const m=e.match||{},rj=e.kind=='rejected';return `<tr style="${rj?'opacity:.5;text-decoration:line-through':''}"><td>${SRC[e.source]&&SRC[e.source].url?`<a href="${esc(SRC[e.source].url)}" target="_blank" rel="noopener" title="${esc(SRC[e.source].about||'')}">${esc(e.source)}</a>`:esc(e.source)}</td><td>${esc(e.ext_id)}${e.desig?' = '+esc(e.desig):''}</td>
+   <td><span class="mflag" style="margin-left:0;background:${(ST[e.status]||{}).color||'#888'}" title="${esc((ST[e.status]||{}).text||'')}">${esc(e.status)}</span></td>
+   <td>${e.kind=='stated'?'their own flag':e.kind=='confirmed'?'confirmed by you':rj?'rejected by you':'orbit shape, '+esc(e.strength)+(m.corrob?` <span class="mut" title="another list's object agrees with this one and matches only this candidate">· agrees with ${esc(m.corrob)}</span>`:'')}</td>
+   <td class="num">${e.ext&&e.ext.a!=null?f(e.ext.a,1)+' / '+f(e.ext.e,2)+' / '+f(e.ext.i,1)+'°':''}</td><td class="num">${m.da==null?'':sgn(m.da,2)}</td><td class="num">${m.de==null?'':sgn(m.de,3)}</td><td class="num">${m.di==null?'':sgn(m.di,2)}</td>
+   <td class="num">${m.dmag==null?'':esc(m.dmag_kind)+' '+f(m.dmag,1)}</td><td class="num">${m.chance==null?'':f(m.chance,2)}</td><td class="num">${m.n_cand?m.n_cand+'/'+m.n_ext:''}</td>
+   <td style="white-space:nowrap">${RO||e.kind=='stated'?'':e.kind=='match'?`<button class="ghost small rw" style="padding:0 6px" onclick="extSet('${esc(r.cid)}','${esc(e.source)}','${esc(e.ext_id)}','confirmed')" title="mark as the same object">same</button> <button class="ghost small rw" style="padding:0 6px" onclick="extSet('${esc(r.cid)}','${esc(e.source)}','${esc(e.ext_id)}','rejected')" title="not the same object: ignore this match">not the same</button>`:`<button class="ghost small rw" style="padding:0 6px" onclick="extSet('${esc(r.cid)}','${esc(e.source)}','${esc(e.ext_id)}','')">undo</button>`}</td></tr>`}).join('')+'</table>'}
+function extSection(cid){const X=(PRIOR&&PRIOR.external)||{};const r=PRIOR&&PRIOR.rows.find(x=>x.cid==cid);
+ if(!(X.sources||[]).length)return `<div class="small mut" style="margin-top:4px">Other lists: none imported yet${RO?'':' (MPC search tab › import a list…)'}.</div>`;
+ const names=X.sources.map(x=>x.source).join(', ');
+ if(!r||!r.ext||!r.ext.entries.length)return `<div class="small" style="margin-top:6px;padding:6px 8px;border:1px solid var(--line);border-radius:8px"><b>Other lists</b> <span class="mut">(${esc(names)})</span>: not in any of them${''}.</div>`;
+ const x=r.ext,C=(PRIOR.colors||{}),live=x.entries.filter(e=>e.kind!='rejected'),weak=live.filter(e=>e.strength=='weak').length;
+ const verdict=x.credit=='taken'?`<span class="mflag" style="margin-left:0;background:${C['credit taken']||'#be123c'}">credit ✗</span> another team already claimed it: ${esc(x.note||'')}`
+  :x.credit=='at risk'?`<span class="mflag" style="margin-left:0;background:${C['credit at risk']||'#d97706'}">race</span> ${esc(x.note||'')}. Make sure a second night at this opposition is reported to the MPC (by anyone) before their submission.`
+  :live.length&&live.length>weak?'Listed elsewhere, but no submission to the MPC is known: credit not affected.':live.length?`Only weak orbit-shape resemblance${weak==1?'':'s'}: probably a different object.`:'All matches were marked “not the same”.';
+ return `<div class="small" style="margin-top:6px;padding:6px 8px;border:1px solid var(--line);border-radius:8px"><b>Other lists</b> <span class="mut">(${esc(names)})</span>
+  <div style="margin:3px 0">${verdict}</div><div style="overflow-x:auto">${extTable(r)}</div>${RO?'':`<a style="cursor:pointer" onclick="POPEN.add('${esc(cid)}');closeDrawer();setView('prior')">MPC search tab ›</a>`}</div>`}
 function priorSection(cid){const r=PRIOR&&PRIOR.rows.find(x=>x.cid==cid);
  const btn=RO?'':` <button class="ghost rw" style="padding:0 8px" onclick="runPrior('${esc(cid)}')" title="known objects and the Isolated Tracklet File, for this candidate only (settings of the MPC search tab)">Search the MPC for ${esc(cid)}</button>`;
  if(!r||!r.runs||(!r.runs.known&&!r.runs.itf))return `<div class="small mut" style="margin-top:4px">MPC search: not run yet.${btn}<div id="drjob"></div></div>`;
@@ -5051,15 +5440,15 @@ function renderPromising(){const N=PROM.days,sel=$('#station').value;
  // the ranking is across all stations; the per-night columns show the station selected at the top
  const rowsAll=PROM.rows.map(r=>{const p=r.per_site.find(x=>x.code==sel);
    return Object.assign({},r,p?{margin:p.margin,hours:p.tonight,hours_win:p.win,nights_win:p.nights,best_ut:p.best_ut,maxalt:p.maxalt,faint_here:p.faint}:{margin:null,hours:0,hours_win:0,nights_win:null,best_ut:'',maxalt:null,faint_here:true})});
- const rows=rowsAll.filter(passF).filter(r=>!hiddenMPC(r.cid));
+ const rows=rowsAll.filter(passF).filter(r=>!hiddenMPC(r.cid)&&extPass(r.cid));
  $('#pnote').innerHTML=`Night of ${esc(PROM.date)}. Ranked across all stations by magnitude margin (station limit − V, up to 1.5 mag) and hours above the minimum altitude in darkness over the next ${N} nights (up to 3 h/night on average), half each, at each candidate's best station. Columns marked <b>${esc(sel)}</b> refer to the station selected at the top. ★ = priority.`;
- $('#ptbl thead').innerHTML='<tr>'+['#','★','ID','Status','Assigned','Promise','V','Best stn',`Δmag ${sel}`,`Hrs tonight ${sel}`,`Hrs next ${N} n ${sel}`,`Nights ≥1h ${sel}`,`Best UT ${sel}`,`Max alt ${sel}`,'1σ″','All stations (h tonight / next n)','Last activity'].map(h=>`<th>${esc(h)}</th>`).join('')+'</tr>';
+ $('#ptbl thead').innerHTML='<tr>'+['#','★','ID','Flags','Status','Assigned','Promise','V','Best stn',`Δmag ${sel}`,`Hrs tonight ${sel}`,`Hrs next ${N} n ${sel}`,`Nights ≥1h ${sel}`,`Best UT ${sel}`,`Max alt ${sel}`,'1σ″','All stations (h tonight / next n)','Last activity','Notes'].map(h=>`<th>${esc(h)}</th>`).join('')+'</tr>';
  $('#ptbl tbody').innerHTML=rows.length?rows.map((r,i)=>{const c=COLORS[r.status]||'#888';return `<tr data-c="${esc(r.cid)}" style="cursor:pointer;background:${tint(c,.12)};box-shadow:inset 4px 0 0 ${c}">
- <td class="num">${i+1}</td><td class="star${r.priority?' on':''}">★</td><td style="white-space:nowrap"><b>${esc(r.cid)}</b>${mpcBadge(r.cid)}</td><td title="${esc(INIT.status_help[r.status]||'')}">${pill(r.status)}</td>
+ <td class="num">${i+1}</td><td class="star${r.priority?' on':''}">★</td><td style="white-space:nowrap"><b>${esc(r.cid)}</b></td><td class="flags">${flagsCell(r.cid)}</td><td title="${esc(INIT.status_help[r.status]||'')}">${pill(r.status)}</td>
  <td>${r.assigned.map(a=>`<span class="asg">${esc(a)}</span>`).join('')}</td><td class="num"><b>${f(r.promise,0)}</b></td><td class="num">${f(r.V)}</td><td>${esc(r.site)}</td><td class="num${r.faint_here?' mut':''}" title="${r.faint_here?'fainter than the limit of '+esc(sel):''}">${sgn(r.margin)}</td>
  <td class="num">${f(r.hours)}</td><td class="num">${f(r.hours_win,0)}</td><td class="num">${r.nights_win??'–'}</td><td>${esc(r.best_ut||'–')}</td><td class="num">${r.maxalt!=null?f(r.maxalt,0)+'°':'–'}</td><td class="num">${sg(r.smaj)}</td>
- <td class="small">${r.per_site.map(p=>`${p.code==sel?'<b>':''}${esc(p.code)}: ${f(p.tonight)}/${f(p.win,0)}${p.code==sel?'</b>':''}${p.faint?' <span class="mut">(faint)</span>':''}`).join(' · ')}</td><td>${esc(r.last||'')}</td></tr>`}).join(''):`<tr><td colspan="17" class="empty">${rowsAll.length?'No candidate passes the sliders.':'No candidate is bright enough and observable from the configured stations.'}</td></tr>`;
- if(rowsAll.length>rows.length)$('#pnote').innerHTML+=` <b>${rowsAll.length-rows.length} hidden by the sliders${$('#hidempc').checked?' or as MPC matches':''}.</b>`;
+ <td class="small">${r.per_site.map(p=>`${p.code==sel?'<b>':''}${esc(p.code)}: ${f(p.tonight)}/${f(p.win,0)}${p.code==sel?'</b>':''}${p.faint?' <span class="mut">(faint)</span>':''}`).join(' · ')}</td><td>${esc(r.last||'')}</td><td class="notes">${notesTags(r.cid)}</td></tr>`}).join(''):`<tr><td colspan="19" class="empty">${rowsAll.length?'No candidate passes the sliders.':'No candidate is bright enough and observable from the configured stations.'}</td></tr>`;
+ if(rowsAll.length>rows.length)$('#pnote').innerHTML+=` <b>${rowsAll.length-rows.length} hidden by the sliders${$('#hidempc').checked?' or as MPC matches':''}${$('#extf').value?' or by the other-lists filter':''}.</b>`;
  document.querySelectorAll('#ptbl tbody tr[data-c]').forEach(tr=>tr.onclick=()=>openCand(tr.dataset.c))}
 async function loadSky(){$('#sky').innerHTML='<span class="spin"></span>Drawing…';
  const my=++SEQ.sky;try{const r=await api('/api/skymap?'+new URLSearchParams({site:$('#station').value,date:$('#date').value}));if(my!==SEQ.sky)return;
@@ -5075,28 +5464,70 @@ async function loadPlan(){
  $('#date').value=PLAN.meta.date;$('#lim').placeholder=PLAN.meta.lim;$('#minalt').placeholder=PLAN.meta.min_alt;
  $('#summary').textContent=PLAN.meta.summary;sliderRanges();renderTable()}
 const COLS=[
- ['#',null],['★','priority'],['ID','cid'],['Status','status_rank'],['Assigned','asg'],['V','V','num'],['Δmag','margin','num'],['Hrs tonight','hours','num'],['Best UT','best_ut'],
+ ['#',null],['★','priority'],['ID','cid'],['Flags','flagrank'],['Status','status_rank'],['Assigned','asg'],['V','V','num'],['Δmag','margin','num'],['Hrs tonight','hours','num'],['Best UT','best_ut'],
  ['Max alt','maxalt','num'],['Window UT','win_ut'],['Hrs next Nn','hours_win','num'],['RA','ra_deg'],['Dec','dec_deg'],
  ['1σ″','smaj','num'],['Moon°','moon_sep','num'],['Score','score','num'],['Promise','promise','num'],['Notes',null]];
-function hiddenMPC(cid){const g=PFLAGS[cid];return $('#hidempc').checked&&!!g&&(g.known=='identified'||g.known=='linked'||g.itf=='verified')}
+function extOf(cid){const g=PFLAGS[cid];return g&&g.ext&&g.ext.length?g:null}
+function extPass(cid){const v=$('#extf')?$('#extf').value:'';if(!v)return true;const g=extOf(cid),k=extState(cid);
+ return v=='in'?!!g:v=='none'?!g:v=='taken'?(k=='claimed'||k=='claimed?'):v=='risk'?(k=='race'||k=='race?'):v=='won'?k=='won':v=='hide'?!(k=='claimed'||k=='claimed?'):true}
+function extText(cid){const g=extOf(cid);return g?g.ext.map(e=>`${e.source} ${e.ext_id} ${e.status} ${e.desig||''}`).join(' '):''}
+function hiddenMPC(cid){const g=PFLAGS[cid];return $('#hidempc').checked&&!!g&&(g.known=='identified'||g.known=='linked'||g.itf=='verified'||g.ext_credit=='taken')}
+const EXLBL={designated:'designated',reported:'reported',submitted:'submitted',queued:'queued',published:'published',listed:'listed'};
+function extBadges(g,max){const X=(PRIOR&&PRIOR.external)||{},ST=X.status||{},SH=X.short||{},all=g.ext||[],n=max||2;
+ const more=all.length>n?`<span class="mflag" style="background:#6b7280" title="${esc(all.slice(n).map(e=>e.source+' '+e.ext_id+' ('+e.status+', '+e.strength+')').join('\n'))}">+${all.length-n}</span>`:'';
+ return all.slice(0,n).map(e=>{const c=(ST[e.status]||{}).color||'#6b7280',weak=!['stated','confirmed','strong'].includes(e.strength);
+  const tip=`${e.ext_id.startsWith(e.source)?'':e.source+' '}${e.ext_id}${e.desig?' = '+e.desig:''}: ${(ST[e.status]||{}).text||e.status}`+(e.strength=='stated'?' (their own flag)':e.strength=='confirmed'?' (confirmed by you)':` (orbit-shape match, ${e.strength}${e.corrob?'; agrees with '+e.corrob:''})`);
+  return `<span class="mflag" style="background:${c}${weak?';opacity:.75':''}" title="${esc(tip)}">${esc(SH[e.source]||e.source)} ${esc(e.status=='designated'&&e.desig?e.desig:EXLBL[e.status]||e.status)}${weak?'?':''}</span>`}).join('')+more}
+const EXSTATE={claimed:['credit ✗','#be123c','Claimed by another team: discovery credit likely taken'],
+ 'claimed?':['maybe claimed','#e11d48','Probably the same object as one another team has already submitted or reported: credit may be taken'],
+ race:['race','#d97706','Race: another team plans to submit it. Make sure a second night at this opposition is reported to the MPC (by anyone) before they do'],
+ 'race?':['race?','#f59e0b','Possible race: probably the same object as one another team plans to submit'],
+ won:['race won','#16a34a','Race won: your second reported night at this opposition came before the other team submitted, so this opposition should be the discovery opposition (until they submit, nothing can change that)'],
+ listed:['listed','#2563eb','In another team’s list, but nothing submitted to the MPC is known: credit not affected']};
+const EXRK={claimed:5,'claimed?':4,race:3,'race?':2,won:1.5,listed:1};
+let _PST=null,_PSTsrc=null;const candSt=cid=>{if(_PSTsrc!==PRIOR){_PSTsrc=PRIOR;_PST=new Map(((PRIOR&&PRIOR.rows)||[]).map(r=>[r.cid,r.status]))}return _PST.get(cid)};
+const extLbl=e=>(e.ext_id.startsWith(e.source)?'':e.source+' ')+e.ext_id+(e.desig&&e.desig!=e.ext_id?' = '+e.desig:'');
+function extState(cid){const g=PFLAGS[cid];if(!g||!(g.ext&&g.ext.length))return null;const ST=((PRIOR&&PRIOR.external)||{}).status||{};let best=null;
+ for(const e of g.ext){const c=(ST[e.status]||{}).credit,sure=['stated','confirmed','strong'].includes(e.strength);
+  const k=c=='taken'?(sure?'claimed':'claimed?'):c=='at risk'?(sure?'race':'race?'):'listed';if(!best||EXRK[k]>EXRK[best])best=k}
+ if((best=='race'||best=='race?')&&candSt(cid)=='recovered')best='won';   // 2 nights reported this opposition, before their batch
+ return best}
+const EXSHORT={designated:'designated',reported:'reported to the MPC',submitted:'submitted, in review',queued:'not yet submitted',published:'published, not submitted',listed:'listed'};
+function extNotes(cid){const g=PFLAGS[cid];if(!g)return[];
+ const shown=new Set();
+ const t=(g.ext||[]).filter(e=>e.strength!='stated').map(e=>{const L=extLbl(e),dup=e.corrob&&e.corrob.split(', ').every(c=>shown.has(c));shown.add(L);shown.add(e.source+' '+e.ext_id);
+  return `${L}: ${EXSHORT[e.status]||e.status}${e.strength=='confirmed'?' (confirmed by you)':e.strength=='strong'?'':' (probable match)'}${e.corrob&&!dup?' · agrees with '+e.corrob:''}`});
+ (g.ext_weak||[]).forEach(e=>t.push(`resembles ${extLbl(e)} (${EXSHORT[e.status]||e.status}; weak)`));
+ return t.length>3?t.slice(0,3).concat([`+${t.length-3} more (details ›)`]):t}
+function extFlag(cid){const k=extState(cid);if(!k)return'';const [txt,col,tip]=EXSTATE[k],g=PFLAGS[cid];
+ return `<span class="mflag" style="background:${col}" title="${esc(tip+'\n'+(g.ext||[]).map(e=>'• '+extLbl(e)+' ('+e.status+', '+e.strength+')').join('\n'))}">${esc(txt)}</span>`}
+const notesTags=cid=>extNotes(cid).map(t=>`<span class="tag" style="border-left:3px solid ${(EXSTATE[extState(cid)]||[0,'#888'])[1]}">${esc(t)}</span>`).join('');
+function flagsCell(cid){const g=PFLAGS[cid];let h=mpcBadge(cid);
+ if(g&&!extState(cid)&&(g.ext_weak||[]).length)h+=`<span class="mflag" style="background:#9ca3af" title="${esc('Weak orbit-shape resemblance only: probably a different object\n'+g.ext_weak.map(e=>'• '+extLbl(e)+' ('+e.status+')').join('\n'))}">list?</span>`;
+ return h.replace(/^<span class="mflag" style="/,'<span class="mflag" style="margin-left:0;')}
+function flagRank(cid){const g=PFLAGS[cid];if(!g)return 0;const k=extState(cid);
+ return (g.known=='identified'||g.known=='linked'?60:0)+({claimed:50,'claimed?':40,race:30,'race?':25,won:15,listed:10}[k]||0)+(g.itf_credit=='taken'?20:g.itf_credit=='at risk'?12:0)+(g.itf=='verified'?5:g.itf=='match'?2:0)+((g.ext_weak||[]).length?1:0)}
 function mpcBadge(cid){const g=PFLAGS[cid];if(!g)return'';let h='';const C=(PRIOR&&PRIOR.colors)||{};
  if(g.known=='identified')h+=`<span class="mflag" style="background:${C.identified||'#dc2626'}" title="Its positions fit the orbit of the known object ${esc(g.desig)} (rms ${f(g.known_rms,1)}″): already designated at the MPC">= ${esc(g.desig)}</span>`;
  else if(g.known=='linked')h+=`<span class="mflag" style="background:${C.linked||'#dc2626'}" title="One orbit fits both its positions and the MPC observations of ${esc(g.desig)} (candidate residuals ${f(g.known_rms,2)}″ rms): already designated at the MPC, with a poor orbit">= ${esc(g.desig)}</span>`;
- if(g.credit=='taken'||g.credit=='at risk')h+=`<span class="mflag" style="background:${C['credit '+g.credit]||'#be123c'}" title="Discovery credit ${g.credit=='taken'?'likely already taken':'at risk'}: ${esc(g.credit_note||'')}">credit ${g.credit=='taken'?'✗':'?'}</span>`;
+ h+=extBadges({ext:(g.ext||[]).filter(e=>e.strength=='stated')},3);    // a team's own flag, e.g. ALE reported
+ h+=extFlag(cid);const ic=g.itf_credit;                               // other lists: claimed / race / listed
+ if((ic=='taken'||ic=='at risk')&&!(ic=='taken'&&['claimed'].includes(extState(cid))))h+=`<span class="mflag" style="background:${C['credit '+ic]||'#be123c'}" title="Discovery credit ${ic=='taken'?'likely already taken':'at risk'} (Isolated Tracklet File): ${esc(g.itf_credit_note||'')}">credit ${ic=='taken'?'✗':'?'}</span>`;
  if(g.itf=='verified')h+=`<span class="mflag" style="background:${C.verified||'#b45309'}" title="${g.n_ver} tracklet${g.n_ver==1?'':'s'} in the Isolated Tracklet File from other stations fit the orbit">ITF ✓${g.n_ver}</span>`;
  else if(g.itf=='match')h+=`<span class="mflag" style="background:${C.match||'#eab308'};color:#222" title="${g.n_itf} tracklet${g.n_itf==1?'':'s'} in the Isolated Tracklet File from other stations near the predicted position (not confirmed by a refit)">ITF ?${g.n_itf}</span>`;
  return h}
 function renderTable(){
  if(!PLAN)return;const rank=$('#rank').value,all=$('#showall').checked,q=$('#filter').value.toLowerCase();
  const here=$('#station').value;
- let rows=PLAN.rows.filter(r=>!r.error);rows.forEach(r=>{r.status_rank=INIT.statuses.indexOf(r.status);r.asg=(r.assigned||[]).join(',')});
+ let rows=PLAN.rows.filter(r=>!r.error);rows.forEach(r=>{r.status_rank=INIT.statuses.indexOf(r.status);r.asg=(r.assigned||[]).join(',');r.flagrank=flagRank(r.cid)});
  if($('#onlypri').checked)rows=rows.filter(r=>r.priority);
  if($('#onlymine').checked)rows=rows.filter(r=>(r.assigned||[]).includes(here));
  const nMpc=rows.filter(r=>hiddenMPC(r.cid)).length;rows=rows.filter(r=>!hiddenMPC(r.cid));
+ const nExt=rows.filter(r=>!extPass(r.cid)).length;rows=rows.filter(r=>extPass(r.cid));
  if(!all)rows=rows.filter(r=>r.observable&&!r.faint);
  const nPre=rows.length;rows=rows.filter(passF);const nSl=nPre-rows.length;
  if(statusFilter!='all')rows=rows.filter(r=>r.status==statusFilter);
- if(q)rows=rows.filter(r=>(r.cid+' '+r.status+' '+r.tags.join(' ')).toLowerCase().includes(q));
+ if(q)rows=rows.filter(r=>(r.cid+' '+r.status+' '+r.tags.join(' ')+' '+extText(r.cid)).toLowerCase().includes(q));
  const ok=r=>(r.observable&&!r.faint)?0:1;
  if(sortKey)rows.sort((a,b)=>{const x=a[sortKey],y=b[sortKey];return ((x>y)-(x<y))*(sortAsc?1:-1)});
  else rows.sort((a,b)=>ok(a)-ok(b)||(rank=='promise'?(b.promise-a.promise)||(b.score-a.score):(b.score-a.score)));
@@ -5106,15 +5537,17 @@ function renderTable(){
  if(!rows.length){$('#tbl tbody').innerHTML=`<tr><td colspan="${COLS.length}" class="empty">No candidate matches. Try “include too faint / not observable”, a fainter limit or a lower minimum altitude.</td></tr>`}
  else $('#tbl tbody').innerHTML=rows.map((r,i)=>{const c=COLORS[r.status]||'#888';const dim=ok(r)?'opacity:.55;':'';
   return `<tr data-c="${esc(r.cid)}" class="${r.cid==SEL?'sel':''}" style="${dim}background:${tint(c,.12)};box-shadow:inset 4px 0 0 ${c}">
-  <td class="num">${i+1}</td><td class="star${r.priority?' on':''}" data-star="${esc(r.cid)}" title="${RO?(r.priority?'priority target':''):'toggle priority'}">★</td><td style="white-space:nowrap"><b>${esc(r.cid)}</b>${mpcBadge(r.cid)}</td><td title="${esc(INIT.status_help[r.status]||'')}">${pill(r.status)}</td>
+  <td class="num">${i+1}</td><td class="star${r.priority?' on':''}" data-star="${esc(r.cid)}" title="${RO?(r.priority?'priority target':''):'toggle priority'}">★</td><td style="white-space:nowrap"><b>${esc(r.cid)}</b></td><td class="flags">${flagsCell(r.cid)}</td><td title="${esc(INIT.status_help[r.status]||'')}">${pill(r.status)}</td>
   <td>${(r.assigned||[]).map(a=>`<span class="asg${a==here?' here':''}">${esc(a)}</span>`).join('')}</td><td class="num">${f(r.V)}</td><td class="num">${sgn(r.margin)}</td>
   <td class="num">${f(r.hours)}</td><td>${r.observable?esc(r.best_ut):'–'}</td><td class="num">${r.observable?f(r.maxalt,0)+'°':'–'}</td><td>${esc(r.win_ut)}</td>
   <td class="num" title="${r.nights_win??0} nights with ≥1 h">${f(r.hours_win,0)}</td><td>${esc(r.ra)}</td><td>${esc(r.dec)}</td><td class="num">${sg(r.smaj)}</td>
   <td class="num">${f(r.moon_sep,0)}</td><td class="num">${f(r.score,0)}</td><td class="num">${f(r.promise,0)}</td>
-  <td class="notes">${(r.observable?[]:['not observable']).concat(r.tags.filter(t=>t!='★ priority'&&t!='not yet recovered'&&!t.startsWith('assigned to '+here)&&!t.startsWith('MPC '))).map(t=>`<span class="tag">${esc(t)}</span>`).join('')}</td></tr>`}).join('');
+  <td class="notes">${(r.observable?[]:['not observable']).concat(r.tags.filter(t=>t!='★ priority'&&t!='not yet recovered'&&!t.startsWith('assigned to '+here)&&!t.startsWith('MPC '))).map(t=>`<span class="tag">${esc(t)}</span>`).join('')}${notesTags(r.cid)}</td></tr>`}).join('');
  document.querySelectorAll('#tbl tbody tr[data-c]').forEach(tr=>tr.onclick=()=>openCand(tr.dataset.c));
  if(!RO)document.querySelectorAll('#tbl td[data-star]').forEach(td=>td.onclick=e=>{e.stopPropagation();togglePriority(td.dataset.star,!td.classList.contains('on'))});
- $('#count').textContent=`${rows.length} shown · ${PLAN.counts.faint} too faint · ${PLAN.counts.unobservable} not observable`+(nSl?` · ${nSl} hidden by sliders`:'')+(nMpc?` · ${nMpc} MPC match${nMpc==1?'':'es'} hidden`:'')}
+ $('#count').textContent=`${rows.length} shown · ${PLAN.counts.faint} too faint · ${PLAN.counts.unobservable} not observable`+(nSl?` · ${nSl} hidden by sliders`:'')+(nMpc?` · ${nMpc} MPC match${nMpc==1?'':'es'} hidden`:'')+(nExt?` · ${nExt} hidden by the other-lists filter`:'')+extCount(rows)}
+function extCount(rows){const n={in:0,taken:0,risk:0};rows.forEach(r=>{const g=extOf(r.cid);if(g){n.in++;const k=extState(r.cid);if(k=='claimed'||k=='claimed?')n.taken++;else if(k=='race'||k=='race?')n.risk++}});
+ return n.in?` · ${n.in} shown are in other lists (${n.taken} claimed, ${n.risk} race${n.risk==1?'':'s'})`:''}
 async function loadProgress(){
  const P=await api('/api/progress');const tot=P.total||1;
  $('#bar').innerHTML=INIT.statuses.map(s=>P.counts[s]?`<div title="${s}: ${P.counts[s]}" style="width:${100*P.counts[s]/tot}%;background:${COLORS[s]}"></div>`:'').join('');
@@ -5295,6 +5728,7 @@ async function openCand(cid){
  <div>Best (UT)<b>${row.observable?esc(row.best_ut)+' · '+f(row.maxalt,0)+'°':'–'}</b></div><div>1σ ellipse<b>${sg(row.smaj)}″ × ${sg(row.smin)}″ @${f(row.unc_pa,0)}°</b></div><div>Motion<b>${f(row.rate,2)}″/h @${f(row.rate_pa,0)}°</b></div>
  <div>Orbit rms<b>${f(o.rms,3)}″ (${o.n_used??'–'}/${o.n_total??'–'})</b></div><div>Arc<b>${f(o.arc_yr,2)} yr</b></div><div>a / e / i<b>${f(o.a,1)} / ${f(o.e,3)} / ${f(o.i,1)}°</b></div></div>
  ${priorSection(cid)}
+ ${extSection(cid)}
  ${chartSVG(d.chart)}
  <h4>Orbit</h4><div id="orbbox"></div>
  <div class="rw"><h4>Log an observation</h4><form class="log" onsubmit="submitLog(event)"><input type="hidden" name="cand" value="${esc(cid)}">
@@ -5625,6 +6059,16 @@ def serve(db, host="127.0.0.1", port=8765, open_browser=False, window_days=30):
                 if self.path == "/api/prior/run":
                     start_prior_job(data)
                     return self._json(dict(ok=True))
+                if self.path == "/api/ext/import":
+                    return self._json(dict(ok=True, messages=ext_import(db, None, source=data.get("source") or None, text=data.get("text") or "")))
+                if self.path == "/api/ext/set":
+                    cid = db.resolve_id(data.get("cand") or "")
+                    if not cid:
+                        raise ValueError("unknown candidate")
+                    ext_set(db, cid, data["source"], data["ext_id"], data.get("kind") or None, data.get("status"), data.get("note"))
+                    return self._json(dict(ok=True))
+                if self.path == "/api/ext/match":
+                    return self._json(dict(ok=True, messages=ext_match(db)))
                 if self.path == "/api/prior/purge":
                     if job["running"]:
                         raise ValueError("cancel the running search first")
@@ -6253,6 +6697,64 @@ def cmd_mpcsearch(args):
     db.commit()
 
 
+def cmd_external(args):
+    db = open_db(args)
+    act = args.action
+    if act == "import":
+        if not args.args:
+            raise ValueError("give the CSV file(s) to import")
+        for f in args.args:
+            for m in ext_import(db, f, source=args.source):
+                print(m)
+    elif act == "match":
+        for m in ext_match(db):
+            print(m)
+    elif act in ("confirm", "reject", "undo"):
+        if len(args.args) != 3:
+            raise ValueError(f"usage: external {act} CANDIDATE SOURCE EXTERNAL_ID   (e.g. external {act} C180 TESS 'TESS TNO-1')")
+        cid = db.resolve_id(args.args[0])
+        if not cid:
+            raise ValueError(f"unknown candidate {args.args[0]}")
+        ext_set(db, cid, args.args[1], args.args[2], {"confirm": "confirmed", "reject": "rejected", "undo": None}[act],
+                args.status, args.note)
+        print(f"{cid} / {args.args[1]} {args.args[2]}: {act}ed" if act != "undo" else f"{cid} / {args.args[1]} {args.args[2]}: manual decision removed")
+    elif act == "clear":
+        src = args.args[0] if args.args else None
+        if not src:
+            raise ValueError("usage: external clear SOURCE (OrbitSift, TESS, ALE, ...)")
+        with db.lock:
+            n = db.x("DELETE FROM ext_objects WHERE source=?", (src,)).rowcount
+            db.x("DELETE FROM ext_flags WHERE source=? AND kind='stated'", (src,))
+            db.commit()
+        print(f"{src}: {n} objects removed")
+        for m in ext_match(db):
+            print(m)
+    else:                                               # list
+        pay = ext_payload(db)
+        for s_ in pay["sources"]:
+            print(f"{s_['source']}: {s_['n']} " + ("flags" if s_.get("flags_only") else "objects") + " ("
+                  + ", ".join(f"{v} {k}" for k, v in sorted(s_["statuses"].items())) + ")")
+        summ = ext_summary(db)
+        rows = []
+        for cid in sorted(summ):
+            for e in summ[cid]["entries"]:
+                if e["kind"] == "rejected" and not args.all:
+                    continue
+                if e["strength"] == "weak" and not args.all:
+                    continue
+                m = e.get("match") or {}
+                rows.append([cid, e["source"], e["ext_id"] + (f" ({e['desig']})" if e.get("desig") else ""), e["status"],
+                             e["kind"] if e["kind"] != "match" else e["strength"],
+                             fmt(m.get("da"), "{:+.2f}"), fmt(m.get("de"), "{:+.3f}"), fmt(m.get("di"), "{:+.2f}"),
+                             (f"{m['dmag_kind']} {m['dmag']:.1f}" if m.get("dmag") is not None else ""),
+                             fmt(m.get("chance"), "{:.2f}"), f"{m.get('n_cand', '')}/{m.get('n_ext', '')}" if m else "",
+                             ("agrees with " + m["corrob"]) if m.get("corrob") else ""])
+        if rows:
+            print_table(["Cand", "Source", "Object", "Status", "Match", "Δa", "Δe", "Δi", "mag", "Chance", "Mult", "Other list"], rows)
+        else:
+            print("No candidate is on another team's list" + ("" if args.all else " (weak matches hidden: --all)"))
+
+
 def cmd_priority(args):
     db = open_db(args)
     if args.action == "list":
@@ -6591,6 +7093,15 @@ def build_parser():
     s.add_argument("--all", action="store_true", help="list every candidate, not only those with matches")
     s.add_argument("--details", action="store_true", help="print every match with its MPC lines")
     s.set_defaults(func=cmd_mpcsearch)
+
+    s = sub.add_parser("external", help="other teams' lists (OrbitSift, TESS, ALE flags): import, match by orbit shape, review")
+    s.add_argument("action", nargs="?", default="list", choices=["list", "import", "match", "confirm", "reject", "undo", "clear"])
+    s.add_argument("args", nargs="*", help="import: CSV files; confirm/reject/undo: CANDIDATE SOURCE ID; clear: SOURCE")
+    s.add_argument("--source", help="import: name of the list (default: guessed from the IDs, e.g. GCT -> OrbitSift)")
+    s.add_argument("--status", help="confirm: override the status (designated, reported, submitted, queued, published)")
+    s.add_argument("--note", help="confirm/reject: a note")
+    s.add_argument("--all", action="store_true", help="list: include weak and rejected matches")
+    s.set_defaults(func=cmd_external)
 
     s = sub.add_parser("priority", help="flag/unflag priority targets")
     s.add_argument("action", choices=["add", "rm", "list"])

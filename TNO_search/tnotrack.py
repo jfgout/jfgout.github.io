@@ -984,7 +984,10 @@ class DB:
                                 ("prior_known", "gap_yr", "REAL"), ("prior_known", "link_rms", "REAL"),
                                 ("prior_known", "link_note", "TEXT"), ("prior_known", "n_mpc_obs", "INTEGER"),
                                 ("ext_matches", "closeness", "REAL"), ("ext_matches", "corrob", "TEXT"),
-                                ("ext_matches", "sig_only", "INTEGER")):
+                                ("ext_matches", "sig_only", "INTEGER"),
+                                ("candidates", "ds_status", "TEXT"), ("candidates", "ds_row", "TEXT"),
+                                ("candidates", "ds_changed_at", "TEXT"), ("candidates", "src", "TEXT"),
+                                ("candidates", "origin", "TEXT")):
             cols = {r[1] for r in self.con.execute(f"PRAGMA table_info({table})")}
             if col not in cols:
                 self.con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
@@ -993,7 +996,7 @@ class DB:
             for L in self.con.execute("SELECT uuid, cand_id, station, tracklet FROM log WHERE tracklet IS NOT NULL AND tracklet != ''").fetchall():
                 for o in parse_astrometry(L["tracklet"])[0]:
                     stn = (o.get("stn") if o.get("stn") not in (None, "500") else L["station"]) or "500"
-                    self.con.execute("UPDATE observations SET log_uuid=? WHERE cand_id=? AND stn=? AND tkey=? AND source!='dataset'",
+                    self.con.execute("UPDATE observations SET log_uuid=? WHERE cand_id=? AND stn=? AND tkey=? AND source NOT IN ('dataset','skydex')",
                                      (L["uuid"], L["cand_id"], stn.upper(), int(round(o["mjd_utc"] * 864000))))
         if (self.get_meta("prior_known_rule") or "") not in ("5", "6"):       # stricter known-object rule (v1.4.4)
             span = {r[0]: (r[1], r[2]) for r in self.con.execute(
@@ -1078,6 +1081,9 @@ class DB:
 
     def add_observation(self, cid, o, source, log_uuid=None):
         tkey = int(round(o["mjd_utc"] * 864000))
+        if source not in ("dataset", "skydex"):    # your own copy of a position someone posted (e.g. your follow-up on Skydex)
+            took = self.x("UPDATE observations SET source=? WHERE cand_id=? AND stn=? AND tkey=? AND source='skydex'",
+                          (source, cid, o["stn"].upper(), tkey)).rowcount
         cur = self.x("""INSERT OR IGNORE INTO observations
             (cand_id,mjd_utc,obs_time,ra,dec,rms_ra,rms_dec,mag,band,stn,source,trksub,tkey,added_at)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -1085,9 +1091,9 @@ class DB:
                       o.get("rms_ra"), o.get("rms_dec"), o.get("mag"), o.get("band"), o["stn"].upper(), source,
                       o.get("trksub") or cid, tkey, utc_iso_now()))
         if log_uuid:
-            self.x("UPDATE observations SET log_uuid=? WHERE cand_id=? AND stn=? AND tkey=? AND source!='dataset'",
+            self.x("UPDATE observations SET log_uuid=? WHERE cand_id=? AND stn=? AND tkey=? AND source NOT IN ('dataset','skydex')",
                    (log_uuid, cid, o["stn"].upper(), tkey))
-        return cur.rowcount
+        return cur.rowcount or (1 if source not in ("dataset", "skydex") and took else 0)
 
     def obs_oid(self, cid, o):
         r = self.q("SELECT oid FROM observations WHERE cand_id=? AND stn=? AND tkey=?",
@@ -1136,7 +1142,7 @@ class DB:
         return d
 
     def save_orbit(self, cid, res, os_, guess):
-        n_net = sum(1 for r in os_.rows if r.get("source") not in (None, "dataset"))
+        n_net = sum(1 for r in os_.rows if r.get("source") not in (None, "dataset", "skydex"))
         self.x("""INSERT OR REPLACE INTO orbits(cand_id,epoch_tdb,x,cov,rms,chi2r,n_used,n_total,rejected,arc_days,
                   first_mjd,last_mjd,guess,backend,fitted_at,n_net) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                (cid, float(res.epoch), json.dumps(list(map(float, res.x))),
@@ -1192,7 +1198,7 @@ class DB:
         return uid
 
     def linked_obs(self, uid):
-        return [dict(r) for r in self.q("SELECT * FROM observations WHERE log_uuid=? AND source!='dataset' ORDER BY mjd_utc", (uid,))]
+        return [dict(r) for r in self.q("SELECT * FROM observations WHERE log_uuid=? AND source NOT IN ('dataset','skydex') ORDER BY mjd_utc", (uid,))]
 
 
 # ----------------------------------------------------------------------------
@@ -1514,7 +1520,7 @@ def sync_entry_obs(db, L):
     """Make the network positions linked to log entry L match its tracklet text (none if deleted or no tracklet).
     Returns (candidates touched, positions now linked)."""
     cids = {r[0] for r in db.q("SELECT DISTINCT cand_id FROM observations WHERE log_uuid=?", (L["uuid"],))}
-    db.x("DELETE FROM observations WHERE log_uuid=? AND source!='dataset'", (L["uuid"],))
+    db.x("DELETE FROM observations WHERE log_uuid=? AND source NOT IN ('dataset','skydex')", (L["uuid"],))
     n = 0
     if not L.get("deleted") and (L.get("tracklet") or "").strip():
         obs, _, _ = tracklet_obs(db, L["tracklet"], L.get("station"))
@@ -1903,16 +1909,21 @@ def parse_obscodes(text):
 
 
 def sync_dataset(db, source=None, cache_dir=None, refresh=False, workers=8, log=print):
+    """Bring the candidates up to date with the dataset.  candidates.csv is always read fresh; a candidate's own
+    files (positions, orbit) are downloaded again when it is new, when its candidates.csv row changed, or with
+    refresh.  Its dataset positions are then replaced (your own observations are never touched).  Candidates no
+    longer in the dataset are kept, marked 'dropped'; a dropped one with the same orbit as a new one is reported as
+    probably renamed."""
     src = source or HF_BASE
     local = os.path.isdir(src)
     cache_dir = Path(cache_dir) if cache_dir else db.path.parent / "dataset"
 
-    def get(path):
+    def get(path, fresh=False):
         if local:
             p = Path(src) / path
             return p.read_bytes() if p.exists() else None
         lp = cache_dir / path
-        if lp.exists() and not refresh:
+        if lp.exists() and not (refresh or fresh):
             return lp.read_bytes()
         try:
             data = http_get(src.rstrip("/") + "/" + path)
@@ -1924,50 +1935,97 @@ def sync_dataset(db, source=None, cache_dir=None, refresh=False, workers=8, log=
         lp.write_bytes(data)
         return data
 
-    raw = get("candidates.csv")
+    raw = get("candidates.csv", fresh=True)
     if raw is None:
         raise SystemExit(f"candidates.csv not found at {src}")
-    cands = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))))
+    now = utc_iso_now()
+    cands = [c for c in csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))) if (c.get("id") or "").strip()]
+    before = {r["id"]: dict(r) for r in db.q("SELECT id, ds_status, ds_row, a, e, i, H, arc_years, nights, evidence, chance_flag,"
+                                                 " orbit_complete FROM candidates WHERE coalesce(src,'ale')='ale'")}
+    fresh_db = not before
+    first = not any(r["ds_row"] for r in before.values())           # first sync with change tracking
+    added, changed, todo = [], [], []
     for c in cands:
-        cid = (c.get("id") or "").strip()
-        if not cid:
-            continue
+        cid = c["id"].strip()
+        row = json.dumps({k: (v or "").strip() for k, v in c.items() if k}, sort_keys=True)
         vals = dict(H=_f(c.get("H")), d_low=_f(c.get("D_km_low")), d_high=_f(c.get("D_km_high")),
                     arc_years=_f(c.get("arc_years")), nights=_f(c.get("nights")), a=_f(c.get("a_au")),
                     e=_f(c.get("e")), i=_f(c.get("i_deg")), node=_f(c.get("node_deg")),
                     argperi=_f(c.get("argperi_deg")), nu=_f(c.get("true_anomaly_deg")),
                     epoch_tdb=_f(c.get("epoch_mjd_tdb")), evidence=c.get("evidence"),
-                    chance_flag=c.get("chance_test_flag"), orbit_complete=c.get("orbit_complete"))
-        if db.candidate(cid):
-            db.x("UPDATE candidates SET " + ", ".join(f"{k}=?" for k in vals) + " WHERE id=?", list(vals.values()) + [cid])
-        else:
+                    chance_flag=c.get("chance_test_flag"), orbit_complete=c.get("orbit_complete"),
+                    ds_status="active", ds_row=row)
+        old = before.get(cid)
+        if old is None:
+            added.append(cid)
+            vals["ds_changed_at"] = now
             db.x("INSERT INTO candidates(id," + ",".join(vals) + ") VALUES (?" + ",?" * len(vals) + ")",
                  [cid] + list(vals.values()))
-    ids = [c["id"].strip() for c in cands if c.get("id")]
-    log(f"{len(ids)} candidates in candidates.csv; fetching per-object files ...")
+        else:
+            if old["ds_row"]:
+                differs = old["ds_row"] != row
+            else:                       # no stored row yet (older version): compare the values themselves
+                differs = any((old[k] is None) != (vals[k] is None) or (old[k] is not None and
+                              (abs(float(old[k]) - float(vals[k])) > 1e-9 * max(1.0, abs(float(old[k])))
+                               if isinstance(old[k], (int, float)) else str(old[k]) != str(vals[k])))
+                              for k in ("a", "e", "i", "H", "arc_years", "nights", "evidence", "chance_flag", "orbit_complete"))
+            if differs:
+                changed.append(cid)
+                vals["ds_changed_at"] = now
+            db.x("UPDATE candidates SET " + ", ".join(f"{k}=?" for k in vals) + " WHERE id=?", list(vals.values()) + [cid])
+        if refresh or old is None or (old["ds_row"] and old["ds_row"] != row) or first:
+            todo.append(cid)
+    ids = [c["id"].strip() for c in cands]
+    gone = [cid for cid, r in before.items() if cid not in set(ids) and (r["ds_status"] or "active") != "dropped"]
+    for cid in gone:
+        db.x("UPDATE candidates SET ds_status='dropped', ds_changed_at=? WHERE id=?", (now, cid))
+    # a dropped candidate whose orbit matches a new one was probably renamed: your log stays under the old ID
+    renamed = []
+    for g in gone:
+        o = before[g]
+        for n_ in added:
+            c = db.candidate(n_)
+            if None not in (o["a"], o["e"], o["i"], c["a"], c["e"], c["i"]) and abs(o["a"] - c["a"]) <= 0.01 * o["a"] \
+                    and abs(o["e"] - c["e"]) <= 0.02 and abs(o["i"] - c["i"]) <= 0.2:
+                renamed.append((g, n_))
+    log(f"{len(ids)} candidates in candidates.csv: {len(added)} new, {len(changed)} with a changed entry, {len(gone)} no longer listed; "
+        f"fetching the files of {len(todo)} ...")
 
     def fetch(cid):
-        return cid, get(f"bodies/{cid}/positions.psv"), get(f"bodies/{cid}/orbit.json")
+        return cid, get(f"bodies/{cid}/positions.psv", fresh=cid in fresh_set), get(f"bodies/{cid}/orbit.json", fresh=cid in fresh_set)
 
-    added = total = 0
+    fresh_set = set(added) | set(changed)
+    new_obs = total = 0
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        for k, (cid, psv, oj) in enumerate(ex.map(fetch, ids), 1):
+        for k, (cid, psv, oj) in enumerate(ex.map(fetch, todo), 1):
             if oj:
                 try:
                     db.x("INSERT OR REPLACE INTO ds_orbits(id,json) VALUES(?,?)", (cid, json.dumps(json.loads(oj))))
                 except json.JSONDecodeError:
                     log(f"  {cid}: orbit.json unreadable")
             if psv:
-                for o in map(_ades_to_obs, parse_ades_psv(psv.decode("utf-8", "replace"))):
-                    if o:
-                        total += 1
-                        added += db.add_observation(cid, o, "dataset")
+                obs = [o for o in map(_ades_to_obs, parse_ades_psv(psv.decode("utf-8", "replace"))) if o]
+                key = lambda: {(r[0], r[1], round(r[2], 7), round(r[3], 7)) for r in
+                               db.q("SELECT stn, tkey, ra, dec FROM observations WHERE cand_id=? AND source='dataset'", (cid,))}
+                k0 = key()
+                db.x("DELETE FROM observations WHERE cand_id=? AND source='dataset'", (cid,))   # revised positions replace old ones
+                for o in obs:
+                    total += 1
+                    db.add_observation(cid, o, "dataset")
+                k1 = key()
+                new_obs += len(k1 - k0)
+                if k0 and k1 != k0 and cid not in added and cid not in changed:
+                    changed.append(cid)          # positions added or revised
+                    db.x("UPDATE candidates SET ds_changed_at=? WHERE id=?", (now, cid))
             if k % 20 == 0:
-                log(f"  {k}/{len(ids)}")
+                log(f"  {k}/{len(todo)}")
     db.set_meta("dataset_source", src)
-    db.set_meta("dataset_synced", utc_iso_now())
+    db.set_meta("dataset_synced", now)
+    if not fresh_db and (added or changed or gone):   # the first download is not an update; a sync with no change keeps the last list
+        db.set_meta("dataset_changes", json.dumps(dict(at=now, added=added, changed=changed, dropped=gone, renamed=renamed)))
     db.commit()
-    return dict(candidates=len(ids), observations=total, new_observations=added)
+    return dict(candidates=len(ids), observations=total, new_observations=new_obs, added=added, changed=changed,
+                dropped=gone, renamed=renamed, fetched=len(todo))
 
 
 # ----------------------------------------------------------------------------
@@ -2072,7 +2130,7 @@ def candidate_status(db):
     for r in db.q("SELECT rejected FROM orbits"):
         rejected.update(json.loads(r[0] or "[]"))
     for r in db.q("SELECT o.oid, o.cand_id, o.mjd_utc, o.stn, o.log_uuid, l.status AS lstatus FROM observations o "
-                  "LEFT JOIN log l ON l.uuid=o.log_uuid AND COALESCE(l.deleted,0)=0 WHERE o.source != 'dataset' AND o.excluded=0"):
+                  "LEFT JOIN log l ON l.uuid=o.log_uuid AND COALESCE(l.deleted,0)=0 WHERE o.source NOT IN ('dataset','skydex') AND o.excluded=0"):
         s = st.get(r["cand_id"])
         if s is None or r["oid"] in rejected:   # positions the orbit fit rejects don't count
             continue
@@ -2775,7 +2833,7 @@ def own_stations(db):
     """Station codes of 'your' network: configured stations, stations in the log, stations of imported astrometry."""
     s = {r[0].upper() for r in db.q("SELECT code FROM stations")}
     s |= {(r[0] or "").upper() for r in db.q("SELECT DISTINCT station FROM log WHERE station IS NOT NULL")}
-    s |= {(r[0] or "").upper() for r in db.q("SELECT DISTINCT stn FROM observations WHERE source!='dataset'")}
+    s |= {(r[0] or "").upper() for r in db.q("SELECT DISTINCT stn FROM observations WHERE source NOT IN ('dataset','skydex')")}
     extra = db.get_meta("own_stations") or ""
     s |= {x.strip().upper() for x in extra.split(",") if x.strip()}
     return {x for x in s if x}
@@ -3319,7 +3377,9 @@ EXT_STATUS = {   # credit: what it means for discovery credit (MPEC 2010-U20: cr
     "reported":   dict(rank=4, color="#be123c", credit="taken", text="already reported to the MPC (by someone)"),
     "submitted":  dict(rank=3, color="#e11d48", credit="taken", text="submitted to the MPC (held for review)"),
     "queued":     dict(rank=2, color="#d97706", credit="at risk", text="the team plans to submit it"),
+    "likely":     dict(rank=3, color="#e11d48", credit="taken", text="likely already reported (not confirmed)"),
     "published":  dict(rank=1, color="#2563eb", credit=None, text="published, not submitted to the MPC"),
+    "doubtful":   dict(rank=0, color="#6b7280", credit=None, text="doubtful in ALE (not seen where expected, or held back)"),
     "listed":     dict(rank=1, color="#6b7280", credit=None, text="listed by that team"),
 }
 EXT_SOURCES = {
@@ -3330,6 +3390,12 @@ EXT_SOURCES = {
                             "second batch to be submitted (NOT), designated (DES)"),
     "TESS": dict(short="TESS", prefix="TESS", statuses={}, url="https://arxiv.org/abs/2611.18452",
                  about="Han et al. 2026, TESS TNOs: barycentric a, e, i; no positions; not submitted to the MPC"),
+    "Giorgi": dict(short="Giorgi", prefix="decam_north", statuses={}, url="https://www.preprints.org/manuscript/202611.2314",
+                   about="Giorgi, NSC DECam north search (Preprints 202611.2314): ADES published, submission likely but unconfirmed"),
+    "Barbaste": dict(short="Barbaste", prefix="PB", statuses={}, url="",
+                     about="Paul Barbaste's list of 2026-11-15: submitted to the MPC, SARC review"),
+    "Skydex": dict(short="Skydex", prefix="", statuses={}, url="https://github.com/macrogrants/skydex",
+                   about="Skydex finding posts (github.com/macrogrants/skydex): each author's own report status"),
     "ALE": dict(short="ALE", prefix="C", statuses={"MPC": "reported"}, url="https://ale-astronomy.org/blog/old-light-new-worlds/",
                 about="the ALE/OpenRSI dataset's status flags (MPC = already reported to the MPC; the flag does not say by whom)"),
 }
@@ -3344,6 +3410,9 @@ CREATE TABLE IF NOT EXISTS ext_objects(source TEXT, ext_id TEXT, status TEXT, ra
 CREATE TABLE IF NOT EXISTS ext_matches(cand_id TEXT, source TEXT, ext_id TEXT, da REAL, de REAL, di REAL, dmag REAL, dmag_kind TEXT,
   chance REAL, n_cand INTEGER, n_ext INTEGER, strength TEXT, matched_at TEXT);
 CREATE INDEX IF NOT EXISTS ext_matches_c ON ext_matches(cand_id);
+CREATE TABLE IF NOT EXISTS ext_rows(object TEXT PRIMARY KEY, status TEXT, n_lists INTEGER, submitted_by TEXT, desig TEXT,
+  notes TEXT, ale TEXT, ids TEXT, possible TEXT, ale_evidence TEXT, H REAL, a REAL, e REAL, i REAL, node REAL, peri REAL,
+  el_from TEXT, imported_at TEXT);
 CREATE TABLE IF NOT EXISTS ext_flags(cand_id TEXT, source TEXT, ext_id TEXT, kind TEXT, status TEXT, note TEXT, set_at TEXT,
   PRIMARY KEY(cand_id, source, ext_id));
 """
@@ -3369,6 +3438,8 @@ def ext_import(db, path, source=None, text=None):
     if not rows:
         raise ValueError("empty file")
     cols = {c.strip().lower(): c for c in rows[0].keys() if c}
+    if "object" in cols and "open (no known mpc report)" in cols:
+        return ext_import_master(db, rows)
     get = lambda r, *names: next(((r.get(cols[n]) or "").strip() for n in names if n in cols), "")
     now = utc_iso_now()
     ids = [get(r, "id") for r in rows]
@@ -3422,6 +3493,762 @@ def ext_import(db, path, source=None, text=None):
     return [f"{source}: {n} objects imported (" + ", ".join(f"{v} {k}" for k, v in sorted(by.items())) + ")"] + ext_match(db)
 
 
+
+MASTER_SOURCES = [("OrbitSift", "OrbitSift"), ("TESS", "TESS paper"), ("Giorgi", "Giorgi"), ("Barbaste", "Barbaste Nov 15"),
+                  ("Skydex", "Skydex posts")]
+ROW_STATUS = {   # one MPC status per object of the merged list, most serious first
+    "designated": "already designated",
+    "reported":   "reported or submitted to the MPC by someone",
+    "likely":     "likely already reported (not confirmed)",
+    "race":       "another team plans to submit it",
+    "published":  "published, nothing submitted to the MPC",
+    "open":       "no known MPC report",
+}
+
+
+def _split_ids(v):
+    return [x.strip() for x in re.split(r"[;,]", v or "") if x.strip()]
+
+
+def _master_status(r, src_ids):
+    """Per-source status of one merged-list row, and the row's overall status."""
+    sub, notes, desig = r["Submitted by"], r["Notes"], r["Designation"]
+    who = [w.strip() for w in sub.split(";") if w.strip()]
+    sure = [w for w in who if "(likely)" not in w]
+    likely = any("(likely)" in w for w in who) or "others' unlinked MPC tracklets" in (r["ALE evidence"] + notes)
+    plan = bool(re.search(r"prepared, not yet submitted|withdrawn", notes, re.I))
+    team = {"OrbitSift": lambda w: "OrbitSift" in w or "Gioele Cerati" in w, "Barbaste": lambda w: "Barbaste" in w,
+            "Giorgi": lambda w: "Giorgi" in w, "TESS": lambda w: False}
+    per = {}
+    for src, ids in src_ids.items():
+        if src == "ALE":
+            continue
+        mine = [w for w in who if team.get(src, lambda w: not any(f(w) for k, f in team.items()) and w != "ALE")(w)]
+        if desig:
+            st = "designated"
+        elif any("(likely)" not in w for w in mine):
+            st = "submitted" if src != "Skydex" or not re.search(r"links of others", notes) else "reported"
+        elif mine:
+            st = "likely"
+        elif src == "OrbitSift" or (src == "Skydex" and plan):
+            st = "queued"
+        elif src == "Skydex":
+            st = "listed"
+        else:
+            st = "published"
+        per[src] = st
+    row = ("designated" if desig else "reported" if sure else "likely" if likely else
+           "race" if "queued" in per.values() or plan else "published" if per else "open")
+    return per, row
+
+
+def ext_import_master(db, rows):
+    """The merged list ('TNO candidates master.csv'): one row per object across ALE, OrbitSift, TESS, Giorgi,
+    Barbaste and Skydex, with who submitted it.  Its cross-identifications replace orbit-shape guessing for the
+    objects it links to an ALE candidate; the other objects are still matched by orbit shape."""
+    now = utc_iso_now()
+    known = set(db.candidate_ids())
+    srcs = [s for s, _ in MASTER_SOURCES]
+    n_rows, n_link, n_pos, unknown, by = 0, 0, 0, set(), {}
+    objs = {}                                   # "OrbitSift GCT0349" -> (source, ext_id) for the possible links
+    with db.lock:
+        db.x("DELETE FROM ext_rows")
+        db.x("DELETE FROM ext_objects WHERE source IN (%s)" % ",".join("?" * len(srcs)), srcs)
+        db.x("DELETE FROM ext_flags WHERE kind IN ('xid','possible','row') OR (kind='stated' AND source='ALE')")
+        pend, seen = [], {}
+        for r in rows:
+            r = {k: (v or "").strip() for k, v in r.items()}
+            seen[r["Object"]] = seen.get(r["Object"], 0) + 1
+            if seen[r["Object"]] > 1:                   # the same name twice (e.g. a catalog row and a post): keep both
+                r["Object"] = f"{r['Object']} ({seen[r['Object']]})"
+            ids = {s: _split_ids(r.get(col)) for s, col in MASTER_SOURCES}
+            ids = {s: v for s, v in ids.items() if v}
+            ales = [c for c in _split_ids(r.get("ALE")) if re.fullmatch(r"C\d+", c)]
+            per, row = _master_status(r, ids)
+            if "ALE" in r["Submitted by"]:
+                row = "reported" if row not in ("designated",) else row
+            by[row] = by.get(row, 0) + 1
+            H, a, e, i = (_f(r.get(k)) for k in ("H", "a (au)", "e", "i (deg)"))
+            note = "; ".join(x for x in (("submitted by " + r["Submitted by"]) if r["Submitted by"] else "", r["Notes"]) if x)
+            for src, lst in ids.items():
+                for eid in lst:
+                    objs[f"{src} {eid}"] = (src, eid)
+                    if a is not None and e is not None and i is not None:
+                        db.x("INSERT OR REPLACE INTO ext_objects(source,ext_id,status,raw_status,a,e,i,q,H,V,a_res,e_res,i_res,desig,note,imported_at)"
+                             " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                             (src, eid, per[src], r["Open (no known MPC report)"], a, e, i, a * (1 - e) if a else None, H, None,
+                              _decimals_half(r.get("a (au)")), _decimals_half(r.get("e")), _decimals_half(r.get("i (deg)")),
+                              r["Designation"] or None, note or None, now))
+            db.x("INSERT OR REPLACE INTO ext_rows(object,status,n_lists,submitted_by,desig,notes,ale,ids,possible,ale_evidence,H,a,e,i,node,peri,el_from,imported_at)"
+                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                 (r["Object"], row, int(_f(r.get("Lists")) or 0), r["Submitted by"] or None, r["Designation"] or None,
+                  r["Notes"] or None, "; ".join(ales) or None, json.dumps(ids), r["Possible links"] or None,
+                  "; ".join(x for x in (r["ALE evidence"], r["ALE flag"]) if x) or None,
+                  H, a, e, i, _f(r.get("Node (deg)")), _f(r.get("Arg. peri (deg)")), r["Elements from"] or None, now))
+            for cid in ales:
+                if cid not in known:
+                    unknown.add(cid)
+                    continue
+                db.x("INSERT OR REPLACE INTO ext_flags(cand_id,source,ext_id,kind,status,note,set_at) VALUES (?,?,?,?,?,?,?)",
+                     (cid, "Lists", r["Object"], "row", row, ROW_STATUS[row], now))
+                for src, lst in ids.items():
+                    for eid in lst:
+                        db.x("INSERT OR REPLACE INTO ext_flags(cand_id,source,ext_id,kind,status,note,set_at) VALUES (?,?,?,?,?,?,?)",
+                             (cid, src, eid, "xid", per[src], "the same object in the merged list", now))
+                        n_link += 1
+                ev = r["ALE evidence"] + " " + r["ALE flag"]
+                ale_st = ("reported" if "reported to the MPC" in ev else "likely" if "others' unlinked MPC tracklets" in ev
+                          else "doubtful" if "doubtful" in ev else None)
+                if ale_st:
+                    db.x("INSERT OR REPLACE INTO ext_flags(cand_id,source,ext_id,kind,status,note,set_at) VALUES (?,?,?,?,?,?,?)",
+                         (cid, "ALE", cid, "stated", ale_st, "ALE evidence: " + ev.strip(), now))
+            pend.append((ales, ids, _split_ids(r["Possible links"])))
+        for ales, ids, poss in pend:      # looser pairs the merge did not join: kept as possible links
+            for p_ in poss:
+                m = re.fullmatch(r"ALE (C\d+)", p_)
+                if m and m.group(1) in known:
+                    for src, lst in ids.items():
+                        for eid in lst:
+                            st = db.q("SELECT status FROM ext_objects WHERE source=? AND ext_id=?", (src, eid))
+                            db.x("INSERT OR IGNORE INTO ext_flags(cand_id,source,ext_id,kind,status,note,set_at) VALUES (?,?,?,?,?,?,?)",
+                                 (m.group(1), src, eid, "possible", st[0][0] if st else "listed", "possible link (looser match) in the merged list", now))
+                            n_pos += 1
+                elif p_ in objs:
+                    src, eid = objs[p_]
+                    st = db.q("SELECT status FROM ext_objects WHERE source=? AND ext_id=?", (src, eid))
+                    for cid in ales:
+                        if cid in known:
+                            db.x("INSERT OR IGNORE INTO ext_flags(cand_id,source,ext_id,kind,status,note,set_at) VALUES (?,?,?,?,?,?,?)",
+                                 (cid, src, eid, "possible", st[0][0] if st else "listed", "possible link (looser match) in the merged list", now))
+                            n_pos += 1
+            n_rows += 1
+        db.set_meta("ext_master_imported", now)
+        db.commit()
+    ext_link_candidates(db)
+    msg = [f"Merged list: {n_rows} objects (" + ", ".join(f"{by[k]} {k}" for k in ROW_STATUS if k in by) + f"); "
+           f"{n_link} cross-identifications with your candidates, {n_pos} possible links"
+           + (f"; {len(unknown)} ALE IDs not in your candidate list (sync the dataset to get them)" if unknown else "")]
+    return msg + ext_match(db)
+
+
+# ----------------------------------------------------------------------------
+# Skydex (skydex.org, GitHub macrogrants/skydex): other people's TNO findings as trackable candidates
+# ----------------------------------------------------------------------------
+SKYDEX_REPO = "macrogrants/skydex"
+SKYDEX_TREE = f"https://api.github.com/repos/{SKYDEX_REPO}/git/trees/main?recursive=1"
+SKYDEX_RAW = f"https://raw.githubusercontent.com/{SKYDEX_REPO}/main/"
+SKYDEX_KINDS = re.compile(r"trans-?neptun|\btno\b|tnos?\b|-tno|kbo|kuiper|centaur|scattered|detached|plutino|resonant|"
+                          r"sedna|etno|outer[- ]solar|distant", re.I)
+SKYDEX_SKIP_CLAIMS = re.compile(r"precovery|recovery|null|limit|audit|census|measurement", re.I)
+
+
+def _yaml_scalar(s):
+    s = s.strip()
+    if not s:
+        return None
+    if s[0] in "'\"" and s[-1] == s[0] and len(s) >= 2:
+        return s[1:-1].replace("''", "'") if s[0] == "'" else s[1:-1]
+    low = s.lower()
+    if low in ("true", "yes"):
+        return True
+    if low in ("false", "no"):
+        return False
+    if low in ("null", "~"):
+        return None
+    try:
+        return int(s) if re.fullmatch(r"[-+]?\d+", s) else float(s)
+    except ValueError:
+        return s
+
+
+def _yaml_flow(s):
+    """Parse a YAML flow collection ({a: 1, b: [x, y]} or [a, 'b c']) into Python."""
+    pos = 0
+
+    def ws():
+        nonlocal pos
+        while pos < len(s) and s[pos] in " \t\r\n":
+            pos += 1
+
+    def token(stop):
+        nonlocal pos
+        ws()
+        if pos < len(s) and s[pos] in "'\"":
+            q = s[pos]
+            j = pos + 1
+            while j < len(s):
+                if s[j] == q and not (q == "'" and j + 1 < len(s) and s[j + 1] == "'"):
+                    break
+                j += 2 if (q == "'" and j + 1 < len(s) and s[j + 1] == "'") else 1
+            v = s[pos + 1:j].replace("''", "'")
+            pos = j + 1
+            return v
+        j = pos
+        depth = 0
+        while j < len(s) and not (depth == 0 and s[j] in stop):
+            depth += s[j] in "[{"
+            depth -= s[j] in "]}"
+            j += 1
+        v = _yaml_scalar(s[pos:j])
+        pos = j
+        return v
+
+    def value(stop):
+        nonlocal pos
+        ws()
+        if pos < len(s) and s[pos] == "{":
+            return mapping()
+        if pos < len(s) and s[pos] == "[":
+            return seq()
+        return token(stop)
+
+    def mapping():
+        nonlocal pos
+        pos += 1
+        out = {}
+        while True:
+            ws()
+            if pos >= len(s) or s[pos] == "}":
+                pos += 1
+                return out
+            k = token(":,}")
+            ws()
+            if pos < len(s) and s[pos] == ":":
+                pos += 1
+                out[str(k)] = value(",}")
+            else:
+                out[str(k)] = None
+            ws()
+            if pos < len(s) and s[pos] == ",":
+                pos += 1
+
+    def seq():
+        nonlocal pos
+        pos += 1
+        out = []
+        while True:
+            ws()
+            if pos >= len(s) or s[pos] == "]":
+                pos += 1
+                return out
+            out.append(value(",]"))
+            ws()
+            if pos < len(s) and s[pos] == ",":
+                pos += 1
+
+    try:
+        return value(",")
+    except Exception:
+        return s
+
+
+def front_matter(text):
+    """The YAML front matter of a Skydex finding (PyYAML when installed, else a small block/flow parser)."""
+    m = re.match(r"\s*---\s*\n(.*?)\n---", text, re.S)
+    if not m:
+        return {}
+    fm = m.group(1)
+    try:
+        import yaml  # type: ignore
+        d = yaml.safe_load(fm)
+        if isinstance(d, dict):
+            return d
+    except Exception:
+        pass
+    lines = [ln for ln in fm.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+
+    def block(i, ind):
+        """Parse lines[i:] at indentation `ind`: returns (value, next index)."""
+        if i < len(lines) and lines[i].lstrip().startswith("- ") and len(lines[i]) - len(lines[i].lstrip()) == ind:
+            out = []
+            while i < len(lines) and len(lines[i]) - len(lines[i].lstrip()) == ind and lines[i].lstrip().startswith("-"):
+                item = lines[i].lstrip()[1:].strip()
+                i += 1
+                if re.match(r"^[\w.-]+\s*:", item) and not item.startswith(("{", "[")):
+                    sub, i2 = block(i, ind + 2) if i < len(lines) and len(lines[i]) - len(lines[i].lstrip()) > ind else ({}, i)
+                    k, _, v = item.partition(":")
+                    d = {k.strip(): (_yaml_flow(v.strip()) if v.strip()[:1] in "{[" else _yaml_scalar(v))}
+                    if isinstance(sub, dict):
+                        d.update(sub)
+                    out.append(d)
+                    i = i2
+                else:
+                    out.append(_yaml_flow(item) if item[:1] in "{[" else _yaml_scalar(item))
+            return out, i
+        out = {}
+        while i < len(lines):
+            ln = lines[i]
+            cur = len(ln) - len(ln.lstrip())
+            if cur < ind:
+                break
+            if cur > ind:                       # continuation of a folded scalar: skip
+                i += 1
+                continue
+            k, sep, v = ln.strip().partition(":")
+            i += 1
+            if not sep:
+                continue
+            v = v.strip()
+            if v in ("", "|", ">", "|-", ">-"):
+                if i < len(lines) and len(lines[i]) - len(lines[i].lstrip()) > ind:
+                    nxt = len(lines[i]) - len(lines[i].lstrip())
+                    if v:                       # literal block: join
+                        txt = []
+                        while i < len(lines) and len(lines[i]) - len(lines[i].lstrip()) >= nxt:
+                            txt.append(lines[i].strip())
+                            i += 1
+                        out[k.strip()] = " ".join(txt)
+                    else:
+                        out[k.strip()], i = block(i, nxt)
+                elif i < len(lines) and lines[i].lstrip().startswith("- ") and len(lines[i]) - len(lines[i].lstrip()) == ind:
+                    out[k.strip()], i = block(i, ind)
+                else:
+                    out[k.strip()] = None
+            elif v[:1] in "{[":
+                j = i                           # a flow collection may run over several lines
+                while v.count("{") + v.count("[") > v.count("}") + v.count("]") and j < len(lines):
+                    v += " " + lines[j].strip()
+                    j += 1
+                i = j
+                out[k.strip()] = _yaml_flow(v)
+            else:
+                out[k.strip()] = _yaml_scalar(v)
+        return out, i
+
+    return block(0, 0)[0]
+
+
+class SkydexRepo:
+    """Files of the Skydex repository: from GitHub (cached by blob sha) or from a local clone."""
+
+    def __init__(self, cache, source=None, refresh=False, log=print):
+        self.local = Path(source) if source and os.path.isdir(source) else None
+        self.cache = Path(cache)
+        self.refresh = refresh
+        self.log = log
+        if self.local:
+            self.files = {str(p.relative_to(self.local)).replace(os.sep, "/"): (None, p.stat().st_size)
+                          for p in self.local.rglob("*") if p.is_file() and ".git" not in p.parts}
+        else:
+            tree = json.loads(http_get(SKYDEX_TREE))
+            if tree.get("truncated"):
+                log("  warning: the GitHub file list is truncated; some findings may be missing")
+            self.files = {t["path"]: (t["sha"], t.get("size", 0)) for t in tree.get("tree", []) if t.get("type") == "blob"}
+        self.index_path = self.cache / "index.json"
+        try:
+            self.index = json.loads(self.index_path.read_text())
+        except (OSError, ValueError):
+            self.index = {}
+        self.downloaded = 0
+
+    def read(self, path):
+        if self.local:
+            p = self.local / path
+            return p.read_text("utf-8", "replace") if p.exists() else None
+        sha = self.files.get(path, (None,))[0]
+        lp = self.cache / path
+        if lp.exists() and not self.refresh and sha and self.index.get(path) == sha:
+            return lp.read_text("utf-8", "replace")
+        try:
+            data = http_get(SKYDEX_RAW + urllib.parse.quote(path))
+        except urllib.error.HTTPError:
+            return None
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        lp.write_bytes(data)
+        self.index[path] = sha
+        self.downloaded += 1
+        return data.decode("utf-8", "replace")
+
+    def read_many(self, paths, workers=8):
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            out = dict(zip(paths, ex.map(self.read, paths)))
+        self.save()
+        return out
+
+    def save(self):
+        if not self.local:
+            self.cache.mkdir(parents=True, exist_ok=True)
+            self.index_path.write_text(json.dumps(self.index))
+
+
+def _sky_num(d, *names):
+    low = {str(k).lower(): v for k, v in (d or {}).items()}
+    for n in names:
+        v = low.get(n.lower())
+        if v not in (None, ""):
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def _sky_elements(d):
+    """Orbital elements from a front-matter `el` map or an orbit-catalog row (any of the usual column names)."""
+    el = dict(a=_sky_num(d, "a", "a_au", "a_bary", "a_bary_au"), e=_sky_num(d, "e"),
+              i=_sky_num(d, "i", "i_deg", "inc", "inc_deg"), node=_sky_num(d, "node", "node_deg", "Omega", "om", "Node (deg)"),
+              peri=_sky_num(d, "peri", "peri_deg", "argperi", "argperi_deg", "w", "omega", "arg_peri_deg"),
+              M=_sky_num(d, "M0", "M", "M_deg", "mean_anomaly", "mean_anomaly_deg", "ma"),
+              tp=_sky_num(d, "tp", "tp_jd", "Tp", "time_perihelion_jd"),
+              epoch=_sky_num(d, "epoch", "epoch_jd", "epoch_jd_tdb", "epoch_tdb", "epoch_mjd", "epoch_mjd_tdb"),
+              H=_sky_num(d, "H", "H_V", "Hv", "H_r"))
+    if el["epoch"] is not None and el["epoch"] > 2400000:
+        el["epoch"] -= 2400000.5                    # JD -> MJD
+    if el["M"] is None and el["tp"] is not None and el["epoch"] is not None and el["a"] and el["a"] > 0:
+        tp = el["tp"] - 2400000.5 if el["tp"] > 2400000 else el["tp"]
+        n = math.degrees(math.sqrt(GM_CENTRAL / el["a"] ** 3))
+        el["M"] = (n * (el["epoch"] - tp)) % 360
+    el["complete"] = all(el[k] is not None for k in ("a", "e", "i", "node", "peri", "M", "epoch")) and 0 <= el["e"] < 1
+    return el
+
+
+def _sky_nu(el):
+    E = float(kepler_E(math.radians(el["M"] % 360), el["e"]))
+    return math.degrees(2 * math.atan2(math.sqrt(1 + el["e"]) * math.sin(E / 2), math.sqrt(1 - el["e"]) * math.cos(E / 2))) % 360
+
+
+def _sky_csv_obs(text):
+    """Astrometry from a CSV with an object column, a time, RA, Dec and station (as in archival_astrometry.csv)."""
+    try:
+        rows = list(csv.DictReader(io.StringIO(text)))
+    except csv.Error:
+        return []
+    if not rows:
+        return []
+    cols = {c.strip().lower(): c for c in rows[0].keys() if c}
+    pick = lambda *n: next((cols[x] for x in n if x in cols), None)
+    ct, cr, cd = pick("utc", "obstime", "time_utc", "date_utc", "datetime_utc", "iso_utc"), pick("ra_deg", "ra"), pick("dec_deg", "dec")
+    cm = pick("mjd_utc", "mjd")
+    cs, co, cmag, cb = pick("stn", "station", "obscode", "code", "mpc_code"), pick("object", "id", "trksub", "name"), pick("mag"), pick("band", "filter")
+    if not (cr and cd and (ct or cm)):
+        return []
+    out = []
+    for r in rows:
+        try:
+            mjd = float(r[cm]) if cm and (r.get(cm) or "").strip() else iso_to_mjd(r[ct])
+            o = dict(mjd_utc=mjd, ra=float(r[cr]), dec=float(r[cd]), stn=((r.get(cs) or "500").strip() or "500").upper())
+        except (ValueError, TypeError, KeyError):
+            continue
+        o["obs_time"] = mjd_to_iso(mjd, 3)
+        o["mag"] = _f(r.get(cmag)) if cmag else None
+        o["band"] = (r.get(cb) or "").strip() or None if cb else None
+        o["ident"] = [(r.get(co) or "").strip()] if co and (r.get(co) or "").strip() else []
+        o["trksub"] = o["ident"][0] if o["ident"] else None
+        out.append(o)
+    return out
+
+
+def _sky_astrometry_files(files, slug):
+    """Astrometry files of a finding: ADES psv/xml anywhere in its code and follow-up folders; MPC 80-column text and
+    astrometry CSVs when their names say so."""
+    out = []
+    for p in files:
+        if not (p.startswith(f"findings/code/{slug}/") or p.startswith(f"findings/followups/{slug}/")):
+            continue
+        name = p.rsplit("/", 1)[-1].lower()
+        if name.endswith(".psv") or (name.endswith(".xml") and "ades" in name):
+            out.append((p, "ades"))
+        elif name.endswith((".txt", ".obs", ".mpc")) and re.search(r"mpc|80|\.obs$|astrometry|obs", name) \
+                and not re.search(r"residual|rules|log|readme|summary|check|orbit", name):
+            out.append((p, "mpc80"))
+        elif name.endswith(".csv") and re.search(r"astrometry|positions|observations|detections", name) \
+                and not re.search(r"residual|known|check|control|exposure|manifest", name):
+            out.append((p, "csv"))
+    return out
+
+
+def _sky_parse(text, kind):
+    if not text:
+        return []
+    try:
+        if kind == "csv":
+            return _sky_csv_obs(text)
+        if kind == "ades":
+            return [o for o in (parse_ades_xml(text) if text.lstrip().startswith("<") else
+                                map(_ades_to_obs, parse_ades_psv(text))) if o]
+        obs = parse_mpc80(text)
+        for o in obs:
+            o.setdefault("ident", [o.get("trksub")] if o.get("trksub") else [])
+        return obs
+    except Exception:
+        return []
+
+
+def skydex_sync(db, source=None, refresh=False, include_withdrawn=False, fit=True, min_a=25.0, log=print):
+    """Bring the TNO candidates posted on Skydex into the program as candidates, with their astrometry, and fit them.
+
+    A finding counts if its front matter says `moving: true`, its kind is outer Solar System (TNO, KBO, centaur,
+    scattered or detached...) or its orbit has a >= min_a, and it is not a precovery, null result or audit of a known
+    object.  Each object gets the elements the finding gives (viewer_data.el, or the batch's orbits_file) and every
+    ADES / MPC 80-column / astrometry-CSV position found in the finding's code and follow-up folders.  Objects with
+    neither a complete orbit nor three positions are skipped (they cannot be pointed at)."""
+    cache = db.path.parent / "skydex"
+    repo = SkydexRepo(cache, source, refresh, log)
+    mds = sorted(p for p in repo.files if re.fullmatch(r"findings/[^/_][^/]*\.md", p))
+    log(f"Skydex: {len(mds)} findings; reading their front matter ...")
+    texts = repo.read_many(mds)
+    now = utc_iso_now()
+    picked = []
+    bad = []
+    for p in mds:
+        try:
+            fm = front_matter(texts.get(p) or "")
+        except Exception:
+            bad.append(p[9:-3])
+            continue
+        if not isinstance(fm, dict) or not fm.get("moving"):
+            continue
+        slug = str(fm.get("id") or p[9:-3])
+        withdrawn = bool(fm.get("withdrawn")) or str(fm.get("status", "")).lower() == "withdrawn"
+        if withdrawn and not include_withdrawn:
+            continue
+        if SKYDEX_SKIP_CLAIMS.search(str(fm.get("claim_type") or "")):
+            continue
+        vd = fm.get("viewer_data") if isinstance(fm.get("viewer_data"), dict) else {}
+        el = _sky_elements(vd.get("el") if isinstance(vd.get("el"), dict) else {})
+        kind_ok = bool(SKYDEX_KINDS.search(" ".join(str(fm.get(k) or "") for k in ("kind", "subtitle", "short_description"))))
+        if not kind_ok and not (el["a"] and el["a"] >= min_a):
+            continue
+        if re.search(r"trojan|main-belt|asteroid|nea\b|comet", str(fm.get("kind") or ""), re.I) and not (el["a"] and el["a"] >= min_a):
+            continue
+        picked.append((slug, fm, vd, el, withdrawn))
+    log(f"  {len(picked)} outer-Solar-System findings; reading their orbit files and astrometry ...")
+    need = []
+    for slug, fm, vd, el, w in picked:
+        if vd.get("orbits_file"):
+            need.append(str(vd["orbits_file"]))
+        need += [p for p, _ in _sky_astrometry_files(repo.files, slug)]
+    data = repo.read_many(sorted(set(need)))
+    existing = {r["id"]: r["src"] for r in db.q("SELECT id, src FROM candidates")}
+    seen_ids, made, n_obs, skipped, fitted, notfit = set(), [], 0, [], [], []
+    for slug, fm, vd, el, withdrawn in picked:
+        try:
+            nb = int(_f(fm.get("batch_count")) or 1)
+            base = dict(slug=slug, url=f"https://skydex.org/{slug}",
+                        finding=str(fm.get("name") or slug) if nb <= 1 else f"{slug} ({nb} objects)",
+                        discoverer=str(fm.get("discoverer") or ""), status=str(fm.get("status") or ""),
+                        claim_type=str(fm.get("claim_type") or ""), kind=str(fm.get("kind") or ""),
+                        date=str(fm.get("discovered_date") or fm.get("date") or ""), withdrawn=withdrawn,
+                        identifiers=[str(x) for x in (fm.get("identifiers") or []) if x is not None][:40],
+                        reported_to=str(fm.get("reported_to") or "")[:400])
+            objs = {}                                     # object id -> dict(el=..., ids=set())
+            of = vd.get("orbits_file")
+            if of and data.get(str(of)):
+                try:
+                    rows = list(csv.DictReader(io.StringIO(data[str(of)])))
+                except csv.Error:
+                    rows = []
+                for r in rows:
+                    low = {str(k).lower(): (v or "").strip() for k, v in r.items() if k}
+                    oid = low.get("id") or low.get("object") or low.get("name") or low.get("designation")
+                    if not oid:
+                        continue
+                    aka = re.split(r"[;,]\s*", low.get("also_known_as") or low.get("aliases") or low.get("trksub") or "")
+                    objs[oid] = dict(el=_sky_elements(r), ids={oid, *[a for a in aka if a]}, mpc=low.get("mpc_status_2026-12-11")
+                                     or low.get("submitted_to_mpc") or low.get("mpc_status") or "", desig=low.get("mpc_designation") or "")
+            n_batch = int(_f(fm.get("batch_count")) or 1)
+            if not objs and n_batch > 1:                  # batch without an orbit file: objects named in `identifiers`
+                for ident in base["identifiers"]:
+                    oid = re.split(r"[\s(]", ident.strip())[0]
+                    if oid and len(oid) >= 3:
+                        objs.setdefault(oid, dict(el=_sky_elements({}), ids={oid}, mpc="", desig=""))
+                lead = str(fm.get("name") or "")
+                if lead in objs:
+                    objs[lead]["el"] = el                 # the front matter's orbit is the lead object's
+            if not objs and n_batch <= 1:
+                name = str(fm.get("name") or slug)
+                objs[name] = dict(el=el, ids={name, *base["identifiers"]}, mpc="", desig="")
+            for v in objs.values():                       # MC-KBO01 is written MCKBO01 as a tracklet ID
+                v["ids"] |= {x.replace("-", "") for x in v["ids"] if x}
+            # astrometry, assigned to objects by tracklet / designation
+            obs_by = {k: [] for k in objs}
+            loose = []
+            for p, kind in _sky_astrometry_files(repo.files, slug):
+                for o in _sky_parse(data.get(p), kind):
+                    ids = set(o.get("ident") or [])
+                    fname = p.rsplit("/", 1)[-1]
+                    hit = next((k for k, v in objs.items() if ids & v["ids"]), None)
+                    if hit is None:
+                        hit = next((k for k, v in objs.items() if any(x and x in fname for x in v["ids"] if len(str(x)) >= 4)), None)
+                    if hit is None and len(objs) == 1 and n_batch <= 1:
+                        hit = next(iter(objs))
+                    if hit is None:
+                        loose.append(o)
+                    else:
+                        obs_by[hit].append(o)
+            if n_batch > 1:                               # batch without an orbit file: one object per tracklet ID
+                for o in loose:
+                    t = o.get("trksub") or (o.get("ident") or [None])[0]
+                    if t:
+                        objs.setdefault(t, dict(el=_sky_elements({}), ids={t}, mpc="", desig=""))
+                        obs_by.setdefault(t, []).append(o)
+            for oid, ob in objs.items():
+                obs = obs_by.get(oid, [])
+                nights = {round(o["mjd_utc"] - 0.3) for o in obs}
+                if not ob["el"]["complete"] and (len(obs) < 3 or len(nights) < 2):
+                    skipped.append(f"{oid} ({slug})")
+                    continue
+                cid = re.sub(r"[^\w.+-]", "_", str(oid))[:40]
+                if existing.get(cid) not in (None, "skydex") or cid in seen_ids:
+                    cid = f"SKY-{cid}"                     # never overwrite an ALE candidate of the same name
+                if cid in seen_ids:
+                    continue
+                seen_ids.add(cid)
+                e_ = ob["el"]
+                origin = dict(base, object=str(oid), aliases=sorted(str(x) for x in ob["ids"] if x and x != oid)[:20],
+                              mpc=ob["mpc"], desig=ob["desig"], elements=bool(e_["complete"]), n_obs=len(obs), n_nights=len(nights))
+                vals = dict(H=e_["H"], a=e_["a"], e=e_["e"], i=e_["i"], node=e_["node"], argperi=e_["peri"],
+                            nu=_sky_nu(e_) if e_["complete"] else None, epoch_tdb=e_["epoch"],
+                            arc_years=((max(o["mjd_utc"] for o in obs) - min(o["mjd_utc"] for o in obs)) / 365.25) if obs else None,
+                            nights=len(nights) or None, designation=ob["desig"] or None, src="skydex", origin=json.dumps(origin),
+                            evidence=f"Skydex: {base['finding']} ({base['status']})")
+                if cid in existing:
+                    db.x("UPDATE candidates SET " + ", ".join(f"{k}=?" for k in vals) + " WHERE id=?", list(vals.values()) + [cid])
+                else:
+                    db.x("INSERT INTO candidates(id," + ",".join(vals) + ") VALUES (?" + ",?" * len(vals) + ")", [cid] + list(vals.values()))
+                db.x("DELETE FROM observations WHERE cand_id=? AND source='skydex'", (cid,))
+                for o in obs:
+                    n_obs += db.add_observation(cid, o, "skydex")
+                made.append((cid, e_["complete"], len(obs), len(nights)))
+        except Exception as e:                        # one odd finding must not stop the import
+            bad.append(f"{slug} ({e.__class__.__name__}: {e})")
+
+    # candidates posted earlier but no longer on Skydex (withdrawn or removed): kept, marked
+    gone = [r[0] for r in db.q("SELECT id FROM candidates WHERE src='skydex'") if r[0] not in seen_ids]
+    for cid in gone:
+        o = json.loads((db.candidate(cid) or {}).get("origin") or "{}")
+        if not o.get("gone"):
+            o["gone"] = now
+            db.x("UPDATE candidates SET origin=? WHERE id=?", (json.dumps(o), cid))
+    for cid in seen_ids:
+        o = json.loads((db.candidate(cid) or {}).get("origin") or "{}")
+        o.pop("gone", None)
+        o["synced"] = now
+        db.x("UPDATE candidates SET origin=? WHERE id=?", (json.dumps(o), cid))
+    db.set_meta("skydex_synced", now)
+    db.commit()
+    if fit:
+        log(f"  fitting {len(made)} orbits ...")
+        for k, (cid, has_el, n, nn) in enumerate(made, 1):
+            res = None
+            arc = ((db.candidate(cid) or {}).get("arc_years") or 0) * 365.25
+            if has_el and arc < 300:
+                pass        # the finding's orbit rests on more than the few positions it posted: keep it
+            elif n >= 3 and nn >= 2:
+                try:
+                    res, info = fit_candidate(db, cid)
+                except Exception as e:                # one bad object must not stop the import
+                    res, info = None, f"fit failed: {e}"
+            if res is None and has_el:
+                c = db.candidate(cid)
+                x = elements_to_state(c["a"], c["e"], c["i"], c["node"], c["argperi"], c["nu"])
+                db.x("""INSERT OR REPLACE INTO orbits(cand_id,epoch_tdb,x,cov,rms,chi2r,n_used,n_total,rejected,arc_days,
+                        first_mjd,last_mjd,guess,backend,fitted_at,n_net) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                     (cid, float(c["epoch_tdb"]), json.dumps(list(map(float, x))), None, None, None, 0, n, "[]",
+                      float((c.get("arc_years") or 0) * 365.25), *(lambda m: (min(m), max(m)))(
+                          [o["mjd_utc"] for o in db.observations(cid)] or [float(c["epoch_tdb"])]),
+                      "Skydex elements (not fitted: uncertainty unknown)", "elements", now, 0))
+                res = True
+            (fitted if res is not None else notfit).append(cid)
+            if k % 20 == 0:
+                log(f"    {k}/{len(made)}")
+        db.commit()
+    for cid, *_ in made:                          # no H in the finding: estimate it from the posted magnitudes
+        c, orb = db.candidate(cid), db.orbit(cid)
+        if c.get("H") is None and orb is not None:
+            H = skydex_estimate_H(db, cid, orb)
+            if H is not None:
+                db.x("UPDATE candidates SET H=? WHERE id=?", (H, cid))
+    db.commit()
+    repo.save()
+    if db.q("SELECT 1 FROM ext_rows LIMIT 1"):
+        ext_link_candidates(db)
+    return dict(findings=len(picked), candidates=len(made), unreadable=bad, observations=n_obs, skipped=skipped, gone=gone,
+                fitted=fitted, notfit=notfit, downloaded=repo.downloaded,
+                elements_only=[c for c in fitted if (db.orbit(c) or {}).get("guess", "").startswith("Skydex elements")])
+
+
+_BAND_TO_V = {"V": 0.0, "G": 0.1, "R": 0.4, "r": 0.35, "Lr": 0.35, "g": -0.45, "Lg": -0.45, "i": 0.75, "Li": 0.75,
+              "I": 0.75, "z": 0.95, "Lz": 0.95, "y": 1.1, "Ly": 1.1, "w": 0.2, "VR": 0.2, "o": 0.3, "c": -0.1, "C": 0.4}
+
+
+def skydex_estimate_H(db, cid, orb):
+    """Rough H from the magnitudes in the posted astrometry (typical TNO colours to convert bands to V)."""
+    obs = [o for o in db.observations(cid) if o.get("mag") is not None]
+    if not obs:
+        return None
+    m = np.array([o["mjd_utc"] for o in obs])
+    try:
+        e = ephemeris(dict(orb, H=0.0), db.site("500") or db.site("W84") or db.site(obs[0]["stn"]), m, with_unc=False)
+    except Exception:
+        return None
+    v = np.array([o["mag"] + _BAND_TO_V.get((o.get("band") or "V").strip(), 0.3) for o in obs])
+    h = v - e["V"]
+    h = h[np.isfinite(h)]
+    return round(float(np.median(h)), 2) if len(h) else None
+
+
+def ext_link_candidates(db):
+    """Objects of the merged list that are candidates of yours under another list's name (e.g. imported from Skydex):
+    link them like the ALE cross-identifications, so their MPC status shows."""
+    al = {}
+    for r in db.q("SELECT id, origin FROM candidates WHERE src='skydex'"):
+        try:
+            o = json.loads(r[1] or "{}")
+        except ValueError:
+            continue
+        for x in [r[0], o.get("object"), *o.get("aliases", [])]:
+            if x:
+                al.setdefault(str(x), r[0])
+    if not al:
+        return 0
+    now, n = utc_iso_now(), 0
+    db.x("DELETE FROM ext_flags WHERE kind IN ('xid','row') AND cand_id IN (SELECT id FROM candidates WHERE src='skydex')")
+    for r in db.q("SELECT object, status, ids FROM ext_rows"):
+        ids = json.loads(r["ids"] or "{}")
+        hit = next((al[x] for v in ids.values() for x in v if x in al), None)
+        if not hit:
+            continue
+        db.x("INSERT OR REPLACE INTO ext_flags(cand_id,source,ext_id,kind,status,note,set_at) VALUES (?,?,?,?,?,?,?)",
+             (hit, "Lists", r["object"], "row", r["status"], ROW_STATUS.get(r["status"], ""), now))
+        for src, lst in ids.items():
+            for eid in lst:
+                st = db.q("SELECT status FROM ext_objects WHERE source=? AND ext_id=?", (src, eid))
+                db.x("INSERT OR REPLACE INTO ext_flags(cand_id,source,ext_id,kind,status,note,set_at) VALUES (?,?,?,?,?,?,?)",
+                     (hit, src, eid, "xid", st[0][0] if st else "listed", "the same object in the merged list", now))
+                n += 1
+    db.commit()
+    return n
+
+
+def cmd_skydex(args):
+    db = open_db(args)
+    res = skydex_sync(db, args.source, refresh=args.refresh, include_withdrawn=args.withdrawn, fit=not args.no_fit)
+    print(f"Skydex: {res['findings']} outer-Solar-System findings -> {res['candidates']} candidates "
+          f"({res['observations']} new positions; {res['downloaded']} files downloaded).")
+    if res["elements_only"]:
+        print(f"  {len(res['elements_only'])} with the finding's orbit only (no usable astrometry; uncertainty unknown): "
+              + ", ".join(res["elements_only"][:30]) + (" …" if len(res["elements_only"]) > 30 else ""))
+    if res["notfit"]:
+        print(f"  {len(res['notfit'])} without a usable orbit (arc too short to fit, no orbit given): "
+              + ", ".join(res["notfit"][:30]) + (" …" if len(res["notfit"]) > 30 else ""))
+    if res["skipped"]:
+        print(f"  {len(res['skipped'])} objects skipped (no orbit and fewer than 3 positions on 2 nights): "
+              + ", ".join(res["skipped"][:20]) + (" …" if len(res["skipped"]) > 20 else ""))
+    if res["gone"]:
+        print(f"  No longer on Skydex (kept, marked): {', '.join(res['gone'])}")
+    if res["unreadable"]:
+        print(f"  {len(res['unreadable'])} findings could not be read: " + "; ".join(res["unreadable"][:10]))
+
+
+def ext_rows_payload(db):
+    rows = [dict(r) for r in db.q("SELECT * FROM ext_rows ORDER BY object")]
+    for r in rows:
+        r["ids"] = json.loads(r["ids"] or "{}")
+    return dict(rows=rows, row_status=ROW_STATUS, imported=db.get_meta("ext_master_imported"),
+                candidates=sorted(db.candidate_ids()))
+
+
 def _cand_shapes(db):
     """Per candidate: a, e, i, H (the dataset's elements, else our fit) and 1-sigma of a, e, i from our fit."""
     orbs = {o["cand_id"]: o for o in db.orbits()}
@@ -3455,7 +4282,8 @@ def _cand_shapes(db):
 def ext_match(db):
     """Match every imported external object with the candidates by orbit shape; store the matches."""
     C = _cand_shapes(db)
-    X = [dict(r) for r in db.q("SELECT * FROM ext_objects")]
+    linked = {(r[0], r[1]) for r in db.q("SELECT source, ext_id FROM ext_flags WHERE kind IN ('xid','possible')")}
+    X = [dict(r) for r in db.q("SELECT * FROM ext_objects") if (r["source"], r["ext_id"]) not in linked]   # the merged list already links these
     if not C or not X:
         return ["No match computed (no candidates with elements, or no external list)."]
     cid = list(C)
@@ -3559,7 +4387,9 @@ def ext_match(db):
         db.set_meta("ext_match_rule", EXT_MATCH_RULE)
         db.commit()
     return [f"Orbit-shape matches with {s}: " + ", ".join(f"{c[k]} {k}" for k in ("strong", "probable", "weak") if k in c)
-            for s, c in sorted(counts.items())] or ["No orbit-shape match with the external lists."]
+            for s, c in sorted(counts.items())] or [f"Orbit-shape matching: none of the {len(X)} objects "
+                                                    + ("the merged list does not already link " if linked else "")
+                                                    + "matches one of your candidates."]
 
 
 def ext_set(db, cid, source, ext_id, kind, status=None, note=None):
@@ -3585,11 +4415,15 @@ def ext_summary(db):
         r = dict(r)
         if r["kind"] in ("confirmed", "rejected"):
             manual[(r["cand_id"], r["source"], r["ext_id"])] = r
-        if r["kind"] in ("stated", "confirmed"):
+        if r["kind"] in ("stated", "confirmed", "xid", "possible"):
+            if r["kind"] in ("xid", "possible") and (r["cand_id"], r["source"], r["ext_id"]) in manual:
+                continue                                    # your own decision wins (added below / dropped)
             o = objs.get((r["source"], r["ext_id"]), {})
             out.setdefault(r["cand_id"], []).append(dict(source=r["source"], ext_id=r["ext_id"], status=r["status"], kind=r["kind"],
-                                                         strength="stated" if r["kind"] == "stated" else "confirmed",
-                                                         note=r["note"], desig=o.get("desig")))
+                                                         strength={"stated": "stated", "confirmed": "confirmed", "xid": "xid",
+                                                                   "possible": "possible"}[r["kind"]],
+                                                         note=r["note"] if r["kind"] != "xid" else o.get("note"), desig=o.get("desig"),
+                                                         ext=o or None))
     for r in db.q("SELECT * FROM ext_matches"):
         r = dict(r)
         man = manual.get((r["cand_id"], r["source"], r["ext_id"]))
@@ -3604,9 +4438,10 @@ def ext_summary(db):
                                                      desig=o.get("desig"), note=o.get("note"), ext=o))
     res = {}
     for cid, es in out.items():
-        es.sort(key=lambda e: (e["kind"] == "rejected", {"confirmed": 0, "stated": 0, "strong": 1, "probable": 2, "weak": 3}.get(e["strength"], 4),
+        es.sort(key=lambda e: (e["kind"] == "rejected", {"confirmed": 0, "stated": 0, "xid": 0, "strong": 1, "probable": 2, "possible": 2,
+                                                         "weak": 3}.get(e["strength"], 4),
                                -EXT_STATUS.get(e["status"], {}).get("rank", 0)))
-        live = [e for e in es if e["kind"] != "rejected" and e["strength"] in ("confirmed", "stated", "strong", "probable")]
+        live = [e for e in es if e["kind"] != "rejected" and e["strength"] in ("confirmed", "stated", "xid", "strong", "probable", "possible")]
         credit, note = None, None
         for e in live:
             c = EXT_STATUS.get(e["status"], {}).get("credit")
@@ -3614,7 +4449,8 @@ def ext_summary(db):
                 credit = c
                 note = (f"{e['source']} {e['ext_id']}" + (f" ({e['desig']})" if e.get("desig") else "") +
                         f": {EXT_STATUS[e['status']]['text']}" +
-                        ("" if e["strength"] in ("confirmed", "stated") else f" - orbit-shape match, {e['strength']}") +
+                        ("" if e["strength"] in ("confirmed", "stated") else " - same object in the merged list" if e["strength"] == "xid"
+                         else " - possible link in the merged list" if e["strength"] == "possible" else f" - orbit-shape match, {e['strength']}") +
                         (f", agrees with {e['match']['corrob']}" if (e.get("match") or {}).get("corrob") else ""))
         res[cid] = dict(entries=es, credit=credit, note=note)
     return res
@@ -3631,10 +4467,11 @@ def ext_payload(db):
             srcs.append(dict(source=s, n=n, statuses={"reported": n}, flags_only=True,
                              **{k: v for k, v in EXT_SOURCES.get(s, {}).items() if k != "statuses"}))
     matched = {(r[0], r[1]) for r in db.q("SELECT source, ext_id FROM ext_matches")}
-    matched |= {(r[0], r[1]) for r in db.q("SELECT source, ext_id FROM ext_flags WHERE kind='confirmed'")}
+    matched |= {(r[0], r[1]) for r in db.q("SELECT source, ext_id FROM ext_flags WHERE kind IN ('confirmed','xid','possible')")}
     unmatched = [dict(r) for r in db.q("SELECT source, ext_id, status, a, e, i, V, H FROM ext_objects ORDER BY source, ext_id")
                  if (r[0], r[1]) not in matched]
-    return dict(sources=srcs, status=EXT_STATUS, tol=EXT_TOL, unmatched=unmatched,
+    return dict(sources=srcs, status=EXT_STATUS, tol=EXT_TOL, unmatched=unmatched, row_status=ROW_STATUS,
+                master=db.get_meta("ext_master_imported"),
                 short={k: v["short"] for k, v in EXT_SOURCES.items()})
 
 
@@ -3719,7 +4556,7 @@ def prior_credit(db):
         return {}
     mine = own_stations(db)
     first = {}
-    for r in db.q("SELECT cand_id, mjd_utc, ra, dec, stn FROM observations WHERE source!='dataset' AND excluded=0 ORDER BY mjd_utc"):
+    for r in db.q("SELECT cand_id, mjd_utc, ra, dec, stn FROM observations WHERE source NOT IN ('dataset','skydex') AND excluded=0 ORDER BY mjd_utc"):
         if r["cand_id"] in by and r["cand_id"] not in first and (r["stn"] or "").upper() in mine:
             first[r["cand_id"]] = (r["mjd_utc"], r["ra"], r["dec"])
     last = {r[0]: (r[1], r[2]) for r in db.q(
@@ -3762,10 +4599,26 @@ def prior_flags(db):
         F(cid).update(credit=c["state"] if c["state"] not in ("ok",) else None, credit_note=c["note"])
         F(cid).update(itf_credit=out[cid]["credit"], itf_credit_note=c["note"])
     rank = {None: 0, "ok": 0, "yours": 1, "at risk": 2, "taken": 3}
+    for r in db.q("SELECT id, origin FROM candidates WHERE src='skydex'"):
+        try:
+            F(r[0]).update(sky=json.loads(r[1] or "{}"))
+        except ValueError:
+            pass
+    ch = json.loads(db.get_meta("dataset_changes") or "{}")
+    for k in ("added", "changed"):
+        for cid in ch.get(k, []):
+            F(cid).update(ds=k, ds_at=ch.get("at"))
+    for r in db.q("SELECT id, ds_changed_at FROM candidates WHERE ds_status='dropped'"):
+        F(r[0]).update(ds="dropped", ds_at=r[1])
+    for o, n in ch.get("renamed", []):
+        F(o).update(ds_renamed=n)
+        F(n).update(ds_renamed_from=o)
+    for r in db.q("SELECT cand_id, ext_id, status FROM ext_flags WHERE kind='row'"):
+        F(r[0]).update(row=r[2], row_object=r[1])          # the merged list's status for this candidate
     for cid, x in ext_summary(db).items():
         f = F(cid)
         f["ext"] = [dict(source=e["source"], ext_id=e["ext_id"], status=e["status"], strength=e["strength"], desig=e.get("desig"),
-                         corrob=(e.get("match") or {}).get("corrob"))
+                         corrob=(e.get("match") or {}).get("corrob"), note=e.get("note"))
                     for e in x["entries"] if e["kind"] != "rejected" and e["strength"] != "weak"]
         f["ext_weak"] = [dict(source=e["source"], ext_id=e["ext_id"], status=e["status"], desig=e.get("desig"))
                          for e in x["entries"] if e["kind"] != "rejected" and e["strength"] == "weak"
@@ -3785,7 +4638,7 @@ def prior_flag_text(f):
         t.append(f"= {f['desig']}")
     for e in f.get("ext") or []:
         t.append(f"{EXT_SOURCES.get(e['source'], {}).get('short', e['source'])} {e['status']}"
-                 + ("" if e["strength"] in ("stated", "confirmed", "strong") else "?"))
+                 + ("" if e["strength"] in ("stated", "confirmed", "strong", "xid") else "?"))
     if f.get("credit") == "taken":
         t.append("credit taken?")
     elif f.get("credit") == "at risk":
@@ -4223,7 +5076,7 @@ def candidate_section(db, cid, orb, st, eph_row, interactive):
                          + '</td>'
                          f'{dele}<td class="mut small">{_e(L["uuid"][:8])}</td></tr>')
         parts.append("</tbody></table>")
-    net = [o for o in obs if o["source"] != "dataset"]
+    net = [o for o in obs if o["source"] not in ("dataset", "skydex")]
     rej = set(orb["rejected"]) if orb else set()
     if net:
         parts.append("<h3>Network astrometry</h3><table><thead><tr><th>obsTime (UTC)</th><th>Stn</th><th>RA</th><th>Dec</th>"
@@ -4266,7 +5119,7 @@ def build_report(db, plans, interactive=False, show_all=False, form_defaults=Non
     counts = {k: 0 for k in STATUS_RANK}
     for cid in ids:
         counts[status[cid]["status"]] += 1
-    n_obs = db.q("SELECT count(*), sum(source!='dataset') FROM observations")[0]
+    n_obs = db.q("SELECT count(*), sum(source NOT IN ('dataset','skydex')) FROM observations")[0]
     n_log = db.q("SELECT count(*) FROM log WHERE COALESCE(deleted,0)=0")[0][0]
     h = [f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
          f"<title>TNO candidate recovery</title><style>{CSS}</style></head><body><main>"]
@@ -4337,7 +5190,7 @@ def build_report(db, plans, interactive=False, show_all=False, form_defaults=Non
         st = status[cid]
         e = eph.get(cid, {})
         el = state_to_elements(o["x"]) if o is not None else {}
-        nds = db.q("SELECT count(*), sum(source!='dataset') FROM observations WHERE cand_id=?", (cid,))[0]
+        nds = db.q("SELECT count(*), sum(source NOT IN ('dataset','skydex')) FROM observations WHERE cand_id=?", (cid,))[0]
         who = ", ".join(sorted(st["stations"]) + sorted(st["observers"]))
         cells = [(f'<a href="#cand-{_e(cid)}">{_e(cid)}</a>', cid), ("★" if st["priority"] else "", 1 if st["priority"] else 0),
                  (_e(", ".join(st["assigned"])), ", ".join(st["assigned"])), (fmt(c.get("H"), "{:.2f}"), c.get("H")),
@@ -4589,11 +5442,11 @@ def cand_static(db, cid, st=None):
                status=st.get("status", "open"), nights=sorted(st.get("nights", ())), stations=sorted(st.get("stations", ())),
                priority_flag=bool(st.get("priority")), assigned=st.get("assigned", []),
                observers=sorted(st.get("observers", ())), log=_log_with_counts(db, cid), n_obs=len(obs),
-               n_net=sum(1 for o in obs if o["source"] != "dataset"),
+               n_net=sum(1 for o in obs if o["source"] not in ("dataset", "skydex")),
                net_obs=[dict(oid=o["oid"], obs_time=o["obs_time"], stn=o["stn"], ra=ra_hms(o["ra"], 3), dec=dec_dms(o["dec"], 2),
                              mag=o["mag"], band=o["band"], source=o["source"],
                              fit="excluded" if o["excluded"] else ("rejected" if o["oid"] in rej else "used"))
-                        for o in obs if o["source"] != "dataset"])
+                        for o in obs if o["source"] not in ("dataset", "skydex")])
     if orb is not None:
         el = state_to_elements(orb["x"])
         out["orbit"] = dict(rms=orb["rms"], n_used=orb["n_used"], n_total=orb["n_total"], arc_yr=orb["arc_days"] / 365.25,
@@ -4810,6 +5663,7 @@ def build_static_app(db, codes, date_arg=None, nights=1, window=30, plan_fn=None
     data["wamo"] = wamo_payload(db)
     data["prior"] = prior_payload(db)
     data["obslog"] = obslog_payload(db)
+    data["lists"] = ext_rows_payload(db)
     if eph_days and eph_days > 0:
         data["anchors"] = ephem_anchors(db, base, int(eph_days), progress)
         data["sites"] = _static_sites(db, [c for c, _ in sites])
@@ -4830,7 +5684,7 @@ def obslog_payload(db):
     astrometry that has no log entry)."""
     st = candidate_status(db)
     npos = {r[0]: r[1] for r in db.q("SELECT log_uuid, count(*) FROM observations WHERE log_uuid IS NOT NULL "
-                                     "AND source!='dataset' AND COALESCE(excluded,0)=0 GROUP BY log_uuid")}
+                                     "AND source NOT IN ('dataset','skydex') AND COALESCE(excluded,0)=0 GROUP BY log_uuid")}
     wamo = {r["log_uuid"]: dict(state=r["state"], summary=r["summary"], desig=r["desig"], at=r["queried_at"])
             for r in db.q("SELECT * FROM wamo_checks")}
     by = {}
@@ -4842,7 +5696,7 @@ def obslog_payload(db):
         by.setdefault(L["cand_id"], []).append(e)
     # imported astrometry not attached to a log entry: one entry per candidate, station and night
     loose = {}
-    for r in db.q("SELECT cand_id, stn, mjd_utc, mag, band, source FROM observations WHERE source!='dataset' "
+    for r in db.q("SELECT cand_id, stn, mjd_utc, mag, band, source FROM observations WHERE source NOT IN ('dataset','skydex') "
                   "AND log_uuid IS NULL AND COALESCE(excluded,0)=0 ORDER BY mjd_utc"):
         night = night_of(db, r["mjd_utc"], r["stn"])           # date of the evening the night started
         k = (r["cand_id"], (r["stn"] or "").upper(), night)
@@ -4893,7 +5747,7 @@ def progress_api(db):
     for r in db.q("SELECT station, count(DISTINCT cand_id) c FROM log WHERE COALESCE(deleted,0)=0 GROUP BY station"):
         by.setdefault(r["station"] or "?", dict(station=r["station"] or "?", total=0))["candidates"] = r["c"]
     recent = [dict(L) for L in db.q("SELECT * FROM log WHERE COALESCE(deleted,0)=0 ORDER BY updated_at DESC LIMIT 15")]
-    n_net = db.q("SELECT count(*) FROM observations WHERE source!='dataset'")[0][0]
+    n_net = db.q("SELECT count(*) FROM observations WHERE source NOT IN ('dataset','skydex')")[0][0]
     return dict(counts=counts, total=len(st), by_station=sorted(by.values(), key=lambda d: d["station"]), recent=recent,
                 n_net_obs=n_net, recovered=sorted(cid for cid, s in st.items() if s["status"] == "recovered"),
                 reported=sorted(cid for cid, s in st.items() if s["status"] == "reported"),
@@ -5000,7 +5854,16 @@ table.trk td{white-space:normal}
 <div id="robanner"></div>
 <main>
   <section>
-    <div class="tabs"><button class="tab" data-v="station">Station plan</button><button class="tab" data-v="promising">Most promising · all stations</button><button class="tab" data-v="sky">Sky map</button><button class="tab" data-v="obs" title="Every observation and attempt, grouped by candidate">Observations</button><button class="tab" data-v="mpc">MPC status</button><button class="tab" data-v="prior" title="Is the candidate already known to the MPC, or in the Isolated Tracklet File?">MPC search</button></div>
+    <div class="tabs"><button class="tab" data-v="station">Station plan</button><button class="tab" data-v="promising">Most promising · all stations</button><button class="tab" data-v="sky">Sky map</button><button class="tab" data-v="obs" title="Every observation and attempt, grouped by candidate">Observations</button><button class="tab" data-v="mpc">MPC status</button><button class="tab" data-v="prior" title="Is the candidate already known to the MPC, or in the Isolated Tracklet File?">MPC search</button><button class="tab" data-v="lists" title="Every object in the other teams' lists (the merged list), with its MPC status">Other lists</button></div>
+    <div id="v-lists" hidden><div class="toolbar">
+      <span id="lsst" style="display:contents"></span>
+      <label class="chk" title="objects that are not ALE candidates in your list"><input type="checkbox" id="lsnot"> not our candidates only</label>
+      <input id="lsq" placeholder="filter: object, ID, submitter, designation…" style="width:230px">
+      <button class="ghost" id="lscsv" title="download the table shown">CSV</button>
+      <button class="ghost rw" id="lssky" title="import the TNO candidates posted on skydex.org (with their orbits and astrometry) as candidates you can plan; the first run downloads about 800 small files">Update from Skydex</button>
+     </div>
+     <div class="small mut" id="lsnote" style="margin:4px 0 8px"></div>
+     <div style="overflow-x:auto"><table id="ltbl"><thead></thead><tbody></tbody></table></div></div>
     <div id="summary" class="mut"></div>
     <div class="fbar" id="fbar">
       <label class="sl" title="Show only candidates at least this bright">V ≤ <b id="vval">any</b><input type="range" id="vmax" step="0.1" min="18" max="26" value="26"></label>
@@ -5014,8 +5877,9 @@ table.trk td{white-space:normal}
     <div class="toolbar"><span id="chips"></span>
       <label class="chk"><input type="checkbox" id="onlypri"> ★ only</label>
       <label class="chk"><input type="checkbox" id="onlymine"> assigned to this station</label>
-      <label class="chk" title="hide candidates the MPC search found as a known object, or with ITF tracklets from other stations that fit the orbit"><input type="checkbox" id="hidempc"> hide MPC matches</label>
-      <label class="chk" title="candidates also found by other searches (OrbitSift, TESS, the ALE status flags): import the lists in the MPC search tab">Other lists <select id="extf"><option value="">any</option><option value="in">in another list</option><option value="taken">claimed or maybe claimed</option><option value="risk">race (team will submit)</option><option value="won">race won</option><option value="none">in no other list</option><option value="hide">hide claimed</option></select></label>
+      <label class="chk" title="hide candidates already reported to the MPC by someone: designated or identified with a known object, reported or submitted by another team (or likely so, or a possible link to such an object), or with tracklets from other stations in the Isolated Tracklet File that fit the orbit"><input type="checkbox" id="hidempc"> hide already reported</label>
+      <label class="chk" title="also list the objects of the other teams' lists that are not ALE candidates (merged list). They have no positions (only orbit shapes are published), so they cannot be planned."><input type="checkbox" id="withlists"> other lists' objects</label>
+      <label class="chk" title="candidates also found by other searches (OrbitSift, TESS, the ALE status flags): import the lists in the MPC search tab">Other lists <select id="extf"><option value="">any</option><option value="in">in another list</option><option value="taken">claimed or maybe claimed</option><option value="risk">race (team will submit)</option><option value="won">race won</option><option value="open">open (no known report)</option><option value="none">in no other list</option><option value="hide">hide claimed</option></select></label>
       <label class="chk"><input type="checkbox" id="showall"> include too faint / not observable</label>
       <input id="filter" placeholder="filter…" style="width:150px"><span id="count" class="mut small"></span></div>
     <div class="tablewrap"><table id="tbl"><thead></thead><tbody></tbody></table></div>
@@ -5151,6 +6015,7 @@ function staticApi(p,body){
   case '/api/init':return S.init;
   case '/api/progress':return S.progress;
   case '/api/wamo':return S.wamo||{candidates:[],colors:{},last:null};
+  case '/api/lists':return S.lists||{rows:[],row_status:{},candidates:[]};
   case '/api/obslog':return S.obslog||{groups:[],statuses:[],colors:{},outcome_colors:{},wamo_colors:{}};
   case '/api/prior':return S.prior||{rows:[],flags:{},files:{},colors:{},own:[],last:null,external:{sources:[],status:{},short:{},unmatched:[]}};
   case '/api/prior/status':return {running:false};
@@ -5206,12 +6071,13 @@ async function init(){
  $('#rank').onchange=()=>{LS.set('tt_rank',$('#rank').value);sortKey=null;renderTable()};
  $('#showall').onchange=renderTable;$('#filter').oninput=renderTable;$('#onlypri').onchange=renderTable;$('#onlymine').onchange=renderTable;
  $('#hidempc').checked=LS.get('tt_hidempc')=='1';$('#hidempc').onchange=()=>{LS.set('tt_hidempc',$('#hidempc').checked?'1':'0');renderTable();if(PROM)renderPromising()};
+ $('#withlists').checked=LS.get('tt_withlists')!=='0';$('#withlists').onchange=()=>{LS.set('tt_withlists',$('#withlists').checked?'1':'0');renderTable()};
  $('#extf').value=LS.get('tt_extf')||'';$('#extf').onchange=()=>{LS.set('tt_extf',$('#extf').value);renderTable();if(PROM)renderPromising()};
  document.querySelectorAll('.obk').forEach(c=>{const v=LS.get('tt_obk_'+c.value);if(v!=null)c.checked=v=='1';c.onchange=()=>{LS.set('tt_obk_'+c.value,c.checked?'1':'0');renderObs()}});
  $('#obstn').onchange=renderObs;$('#obq').oninput=renderObs;$('#obsort').value=LS.get('tt_obsort')||'cid';$('#obsort').onchange=()=>{LS.set('tt_obsort',$('#obsort').value);renderObs()};
  $('#obexp').onclick=()=>{const G=obsGroups();const all=G.every(g=>!OBCLOSED.has(g.cid));G.forEach(g=>all?OBCLOSED.add(g.cid):OBCLOSED.delete(g.cid));renderObs()};$('#obcsv').onclick=obsCSV;
  $('#prbtn').onclick=()=>runPrior();$('#prpurge').onclick=purgePrior;$('#prcand').oninput=renderPrior;$('#prcand').onkeydown=e=>{if(e.key=='Enter')runPrior()};$('#prall').onchange=renderPrior;$('#prsig').value=LS.get('tt_prsig')||(INIT.prior_max_sigma||5);
- try{PRIOR=await api('/api/prior');PFLAGS=PRIOR.flags||{}}catch(e){}
+ try{PRIOR=await api('/api/prior');PFLAGS=PRIOR.flags||{}}catch(e){}try{LISTS=await api('/api/lists')}catch(e){}
  $('#wamobtn').onclick=wamoCheck;$('#stbtn').onclick=openStations;$('#impbtn').onclick=openImport;$('#trkbtn').onclick=openTracklet;
  $('#modalbg').onclick=e=>{if(e.target.id=='modalbg')closeModal()};
  document.addEventListener('keydown',e=>{if(e.key=='Escape'){closeModal();closeDrawer()}});
@@ -5227,8 +6093,40 @@ async function refresh(){await Promise.all([loadPlan(),loadProgress()]);await lo
  if(!RO)$('#replink').href='/report.html?'+new URLSearchParams({site:INIT.stations.map(s=>s.code).join(','),date:$('#date').value})}
 function fbarVis(){const m=VIEW==='mpc'||VIEW==='prior'||VIEW==='obs';$('#fbar').style.display=m?'none':'';$('#summary').style.display=m?'none':''}
 function setView(v){VIEW=v;LS.set(RO?'tt_view_ro':'tt_view',v);document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.dataset.v==v));
- ['station','promising','sky','obs','mpc','prior'].forEach(k=>$('#v-'+k).hidden=k!=v);loadView()}
-async function loadView(){fbarVis();if(VIEW=='promising')await loadPromising();else if(VIEW=='sky')await loadSky();else if(VIEW=='mpc')await loadMPC();else if(VIEW=='prior')await loadPrior();else if(VIEW=='obs')await loadObs()}
+ ['station','promising','sky','obs','mpc','prior','lists'].forEach(k=>$('#v-'+k).hidden=k!=v);loadView()}
+async function loadView(){fbarVis();if(VIEW=='promising')await loadPromising();else if(VIEW=='sky')await loadSky();else if(VIEW=='mpc')await loadMPC();else if(VIEW=='prior')await loadPrior();else if(VIEW=='obs')await loadObs();else if(VIEW=='lists')await loadLists()}
+let LISTS=null;const LSEL=new Set(['designated','reported','likely','race','published','open']);
+const LSCOL={designated:'#7f1d1d',reported:'#be123c',likely:'#e11d48',race:'#d97706',published:'#2563eb',open:'#0f766e'};
+const LSLBL={designated:'designated',reported:'reported',likely:'likely reported',race:'race',published:'published only',open:'open'};
+async function loadLists(){try{LISTS=await api('/api/lists')}catch(e){$('#lsnote').textContent='Error: '+e.message;return}
+ const n={};LISTS.rows.forEach(r=>n[r.status]=(n[r.status]||0)+1);
+ $('#lsst').innerHTML=Object.keys(LSLBL).map(k=>`<label class="chk" title="${esc(LISTS.row_status[k]||'')}"><input type="checkbox" class="lsk" value="${k}" ${LSEL.has(k)?'checked':''}> <span class="dot" style="background:${LSCOL[k]}"></span>${LSLBL[k]} (${n[k]||0})</label>`).join('');
+ document.querySelectorAll('.lsk').forEach(c=>c.onchange=()=>{c.checked?LSEL.add(c.value):LSEL.delete(c.value);renderLists()});
+ $('#lsnot').onchange=renderLists;$('#lsq').oninput=renderLists;$('#lscsv').onclick=listsCSV;
+ if($('#lssky')){if(RO)$('#lssky').hidden=true;else $('#lssky').onclick=async()=>{const b=$('#lssky');b.disabled=true;b.textContent='Updating from Skydex… (a minute or two)';
+  try{const r=await api('/api/skydex',{});toast(r.messages.join(' · '));await loadPrior();try{LISTS=await api('/api/lists')}catch(e){}await refresh();renderLists()}catch(e){toast(e.message,true)}
+  b.disabled=false;b.textContent='Update from Skydex'}}
+ renderLists()}
+function listsShown(){const q=$('#lsq').value.toLowerCase(),mine=new Set(LISTS.candidates),onlyNot=$('#lsnot').checked;
+ return LISTS.rows.filter(r=>LSEL.has(r.status)&&(!onlyNot||!(r.ale||'').split('; ').some(c=>mine.has(c)))&&
+  (!q||[r.object,r.ale,r.submitted_by,r.desig,r.notes,r.possible,r.ale_evidence,...Object.entries(r.ids).map(([k,v])=>k+' '+v.join(' '))].join(' ').toLowerCase().includes(q)))}
+function renderLists(){if(!LISTS)return;
+ if(!LISTS.rows.length){$('#lsnote').innerHTML=`No merged list imported yet.${RO?'':' Import <b>TNO candidates master.csv</b> with <i>import a list…</i> in the MPC search tab, or <code>python tnotrack.py external import "TNO candidates master.csv"</code>.'}`;$('#ltbl thead').innerHTML='';$('#ltbl tbody').innerHTML='';return}
+ const rows=listsShown(),mine=new Set(LISTS.candidates);
+ $('#lsnote').innerHTML=`${rows.length} of ${LISTS.rows.length} objects shown · merged list imported ${esc((LISTS.imported||'').slice(0,16).replace('T',' '))} UTC. `+
+  `Only ALE candidates can be planned: the other lists publish orbit shapes but no positions (no epoch or mean anomaly). Statuses are as the authors state them, and change daily.`;
+ $('#ltbl thead').innerHTML='<tr>'+['Object','MPC status','Lists','In the lists as','Our candidate','Submitted by','Designation','H','a au','e','i °','Notes'].map(h=>`<th>${h}</th>`).join('')+'</tr>';
+ $('#ltbl tbody').innerHTML=rows.map(r=>{const al=(r.ale||'').split('; ').filter(Boolean);
+  const ids=Object.entries(r.ids).map(([k,v])=>`<span class="tag">${esc(v.map(x=>x.startsWith(k)?x:k+' '+x).join(', '))}</span>`).join('');
+  const ours=al.map(c=>mine.has(c)?`<a style="cursor:pointer;font-weight:600" onclick="openCand('${esc(c)}')">${esc(c)}</a>${mpcBadge(c)}`:`<span class="mut" title="not in your candidate list: sync the dataset">${esc(c)}</span>`).join(' ');
+  const notes=[r.notes,r.ale_evidence&&'ALE: '+r.ale_evidence,r.possible&&'possible link: '+r.possible].filter(Boolean).map(t=>`<span class="tag">${esc(t)}</span>`).join('');
+  return `<tr><td style="white-space:nowrap"><b>${esc(r.object)}</b></td><td><span class="pill" style="background:${LSCOL[r.status]||'#888'}" title="${esc(LISTS.row_status[r.status]||'')}">${esc(LSLBL[r.status]||r.status)}</span></td>
+   <td class="num">${r.n_lists||''}</td><td>${ids}</td><td style="white-space:nowrap">${ours}</td><td>${esc(r.submitted_by||'')}</td><td>${esc(r.desig||'')}</td>
+   <td class="num">${f(r.H,1)}</td><td class="num">${f(r.a,2)}</td><td class="num">${f(r.e,3)}</td><td class="num">${f(r.i,2)}</td><td class="notes">${notes}</td></tr>`}).join('')||'<tr><td colspan="12" class="empty">Nothing matches the filters.</td></tr>'}
+function listsCSV(){const q=v=>'"'+String(v??'').replace(/"/g,'""')+'"';
+ const L=[['object','mpc_status','lists','ids','ale','submitted_by','designation','H','a','e','i','notes','ale_evidence','possible_links'].join(',')];
+ listsShown().forEach(r=>L.push([r.object,r.status,r.n_lists,Object.entries(r.ids).map(([k,v])=>k+' '+v.join(' ')).join('; '),r.ale,r.submitted_by,r.desig,r.H,r.a,r.e,r.i,r.notes,r.ale_evidence,r.possible].map(q).join(',')));
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([L.join('\n')],{type:'text/csv'}));a.download='other_lists.csv';a.click()}
 let WAMO=null;const WOPEN=new Set();
 async function loadMPC(){try{WAMO=await api('/api/wamo')}catch(e){$('#wamonote').textContent='Error: '+e.message;return}renderMPC()}
 function wbadge(ch){const st=ch?ch.state:'unchecked',c=(WAMO&&WAMO.colors[st])||'#9aa0a6';return `<span class="pill" style="background:${c}">${esc(st.replace('_',' '))}</span>`}
@@ -5293,7 +6191,7 @@ function obTrk(u){OBTRK.has(u)?OBTRK.delete(u):OBTRK.add(u);renderObs()}
 async function obEdit(cid,u){await openCand(cid);openLogEdit(u)}
 function obsCSV(){const G=obsGroups(),q=v=>{v=v==null?'':String(v);return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v};
  const L=[['candidate','status','other_lists','night_ut','station','observer','outcome','log_status','mag','lim_mag','positions','mpc_state','notes'].join(',')];
- const xl=c=>{const g=extOf(c);return g?g.ext.map(e=>`${e.source} ${e.ext_id}${e.desig?' = '+e.desig:''} (${e.status}${['stated','confirmed','strong'].includes(e.strength)?'':', '+e.strength})`).join('; '):''};
+ const xl=c=>{const g=extOf(c);return g?g.ext.map(e=>`${e.source} ${e.ext_id}${e.desig?' = '+e.desig:''} (${e.status}${['stated','confirmed','strong','xid'].includes(e.strength)?'':', '+e.strength})`).join('; '):''};
  G.forEach(g=>g.shown.forEach(e=>L.push([g.cid,g.status,xl(g.cid),e.night,e.station,e.observer,OUTLBL[e.outcome],e.status,e.mag,e.lim_mag,e.n_pos,e.wamo?e.wamo.state:'',e.notes].map(q).join(','))));
  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([L.join('\n')+'\n'],{type:'text/csv'}));a.download='tnotrack_observations.csv';document.body.appendChild(a);a.click();a.remove()}
 let PRIOR=null,PFLAGS={},PPOLL=null,PWAS=false,PFOCUS=new Set();const POPEN=new Set();
@@ -5362,7 +6260,7 @@ function extTable(r){if(!(r.ext&&r.ext.entries.length))return '';const X=PRIOR.e
  return `<table class="small prd" style="margin-top:6px"><tr><th>Other search</th><th>Object</th><th>Status</th><th>How</th><th class="num" title="their published a / e / i">Theirs a / e / i</th><th class="num" title="candidate minus theirs">Δa au</th><th class="num">Δe</th><th class="num">Δi °</th><th class="num" title="ΔH, or their V minus our H">mag</th><th class="num" title="expected number of candidates matching this closely by chance (control: their orbit shifted in i or a)">chance</th><th class="num" title="candidates matching their object / their objects matching this candidate">mult.</th><th></th></tr>`+
   r.ext.entries.map(e=>{const m=e.match||{},rj=e.kind=='rejected';return `<tr style="${rj?'opacity:.5;text-decoration:line-through':''}"><td>${SRC[e.source]&&SRC[e.source].url?`<a href="${esc(SRC[e.source].url)}" target="_blank" rel="noopener" title="${esc(SRC[e.source].about||'')}">${esc(e.source)}</a>`:esc(e.source)}</td><td>${esc(e.ext_id)}${e.desig?' = '+esc(e.desig):''}</td>
    <td><span class="mflag" style="margin-left:0;background:${(ST[e.status]||{}).color||'#888'}" title="${esc((ST[e.status]||{}).text||'')}">${esc(e.status)}</span></td>
-   <td>${e.kind=='stated'?'their own flag':e.kind=='confirmed'?'confirmed by you':rj?'rejected by you':'orbit shape, '+esc(e.strength)+(m.corrob?` <span class="mut" title="another list's object agrees with this one and matches only this candidate">· agrees with ${esc(m.corrob)}</span>`:'')}</td>
+   <td>${e.kind=='stated'?'their own flag':e.kind=='confirmed'?'confirmed by you':e.kind=='xid'?'same object (merged list)':e.kind=='possible'?'possible link (merged list)':rj?'rejected by you':'orbit shape, '+esc(e.strength)+(m.corrob?` <span class="mut" title="another list's object agrees with this one and matches only this candidate">· agrees with ${esc(m.corrob)}</span>`:'')}</td>
    <td class="num">${e.ext&&e.ext.a!=null?f(e.ext.a,1)+' / '+f(e.ext.e,2)+' / '+f(e.ext.i,1)+'°':''}</td><td class="num">${m.da==null?'':sgn(m.da,2)}</td><td class="num">${m.de==null?'':sgn(m.de,3)}</td><td class="num">${m.di==null?'':sgn(m.di,2)}</td>
    <td class="num">${m.dmag==null?'':esc(m.dmag_kind)+' '+f(m.dmag,1)}</td><td class="num">${m.chance==null?'':f(m.chance,2)}</td><td class="num">${m.n_cand?m.n_cand+'/'+m.n_ext:''}</td>
    <td style="white-space:nowrap">${RO||e.kind=='stated'?'':e.kind=='match'?`<button class="ghost small rw" style="padding:0 6px" onclick="extSet('${esc(r.cid)}','${esc(e.source)}','${esc(e.ext_id)}','confirmed')" title="mark as the same object">same</button> <button class="ghost small rw" style="padding:0 6px" onclick="extSet('${esc(r.cid)}','${esc(e.source)}','${esc(e.ext_id)}','rejected')" title="not the same object: ignore this match">not the same</button>`:`<button class="ghost small rw" style="padding:0 6px" onclick="extSet('${esc(r.cid)}','${esc(e.source)}','${esc(e.ext_id)}','')">undo</button>`}</td></tr>`}).join('')+'</table>'}
@@ -5395,7 +6293,7 @@ async function pollPrior(){if(RO)return;let s;clearTimeout(PPOLL);
  showJob(s);
  if(s.running){PWAS=true;PPOLL=setTimeout(pollPrior,1200)}
  else if(PWAS){PWAS=false;toast(s.error?'MPC search failed':s.cancelled?'MPC search cancelled':'MPC search finished',!!s.error);
-  try{PRIOR=await api('/api/prior');PFLAGS=PRIOR.flags||{}}catch(e){}if(VIEW=='prior')renderPrior();renderTable();if(PROM&&VIEW=='promising')renderPromising();
+  try{PRIOR=await api('/api/prior');PFLAGS=PRIOR.flags||{}}catch(e){}try{LISTS=await api('/api/lists')}catch(e){}if(VIEW=='prior')renderPrior();renderTable();if(PROM&&VIEW=='promising')renderPromising();
   if(SEL&&$('#drawer').classList.contains('open'))openCand(SEL)}}
 async function runPrior(only){const k=$('#prknown').checked,i=$('#pritf').checked;if(!k&&!i){toast('Tick known objects and/or ITF',true);return}
  LS.set('tt_prsig',$('#prsig').value);
@@ -5448,7 +6346,7 @@ function renderPromising(){const N=PROM.days,sel=$('#station').value;
  <td>${r.assigned.map(a=>`<span class="asg">${esc(a)}</span>`).join('')}</td><td class="num"><b>${f(r.promise,0)}</b></td><td class="num">${f(r.V)}</td><td>${esc(r.site)}</td><td class="num${r.faint_here?' mut':''}" title="${r.faint_here?'fainter than the limit of '+esc(sel):''}">${sgn(r.margin)}</td>
  <td class="num">${f(r.hours)}</td><td class="num">${f(r.hours_win,0)}</td><td class="num">${r.nights_win??'–'}</td><td>${esc(r.best_ut||'–')}</td><td class="num">${r.maxalt!=null?f(r.maxalt,0)+'°':'–'}</td><td class="num">${sg(r.smaj)}</td>
  <td class="small">${r.per_site.map(p=>`${p.code==sel?'<b>':''}${esc(p.code)}: ${f(p.tonight)}/${f(p.win,0)}${p.code==sel?'</b>':''}${p.faint?' <span class="mut">(faint)</span>':''}`).join(' · ')}</td><td>${esc(r.last||'')}</td><td class="notes">${notesTags(r.cid)}</td></tr>`}).join(''):`<tr><td colspan="19" class="empty">${rowsAll.length?'No candidate passes the sliders.':'No candidate is bright enough and observable from the configured stations.'}</td></tr>`;
- if(rowsAll.length>rows.length)$('#pnote').innerHTML+=` <b>${rowsAll.length-rows.length} hidden by the sliders${$('#hidempc').checked?' or as MPC matches':''}${$('#extf').value?' or by the other-lists filter':''}.</b>`;
+ if(rowsAll.length>rows.length)$('#pnote').innerHTML+=` <b>${rowsAll.length-rows.length} hidden by the sliders${$('#hidempc').checked?' or as already reported':''}${$('#extf').value?' or by the other-lists filter':''}.</b>`;
  document.querySelectorAll('#ptbl tbody tr[data-c]').forEach(tr=>tr.onclick=()=>openCand(tr.dataset.c))}
 async function loadSky(){$('#sky').innerHTML='<span class="spin"></span>Drawing…';
  const my=++SEQ.sky;try{const r=await api('/api/skymap?'+new URLSearchParams({site:$('#station').value,date:$('#date').value}));if(my!==SEQ.sky)return;
@@ -5467,47 +6365,79 @@ const COLS=[
  ['#',null],['★','priority'],['ID','cid'],['Flags','flagrank'],['Status','status_rank'],['Assigned','asg'],['V','V','num'],['Δmag','margin','num'],['Hrs tonight','hours','num'],['Best UT','best_ut'],
  ['Max alt','maxalt','num'],['Window UT','win_ut'],['Hrs next Nn','hours_win','num'],['RA','ra_deg'],['Dec','dec_deg'],
  ['1σ″','smaj','num'],['Moon°','moon_sep','num'],['Score','score','num'],['Promise','promise','num'],['Notes',null]];
-function extOf(cid){const g=PFLAGS[cid];return g&&g.ext&&g.ext.length?g:null}
+function extOf(cid){const g=PFLAGS[cid];return g&&(g.ext||[]).some(e=>e.source!='ALE')?g:null}   // in another team's list
 function extPass(cid){const v=$('#extf')?$('#extf').value:'';if(!v)return true;const g=extOf(cid),k=extState(cid);
- return v=='in'?!!g:v=='none'?!g:v=='taken'?(k=='claimed'||k=='claimed?'):v=='risk'?(k=='race'||k=='race?'):v=='won'?k=='won':v=='hide'?!(k=='claimed'||k=='claimed?'):true}
-function extText(cid){const g=extOf(cid);return g?g.ext.map(e=>`${e.source} ${e.ext_id} ${e.status} ${e.desig||''}`).join(' '):''}
-function hiddenMPC(cid){const g=PFLAGS[cid];return $('#hidempc').checked&&!!g&&(g.known=='identified'||g.known=='linked'||g.itf=='verified'||g.ext_credit=='taken')}
+ return v=='in'?!!g:v=='none'?!g:v=='taken'?(k=='claimed'||k=='claimed?'):v=='risk'?(k=='race'||k=='race?'):v=='won'?k=='won':v=='open'?k=='open':v=='hide'?!(k=='claimed'||k=='claimed?'):true}
+function extText(cid){const g=PFLAGS[cid];return g&&g.ext?g.ext.map(e=>`${e.source} ${e.ext_id} ${e.status} ${e.desig||''}`).join(' '):''}
+function isReported(cid){const g=PFLAGS[cid];if(!g)return false;const k=extState(cid);
+ return g.known=='identified'||g.known=='linked'||g.itf=='verified'||g.itf_credit=='taken'||k=='claimed'||k=='claimed?'}
+function hiddenMPC(cid){return $('#hidempc').checked&&isReported(cid)}
+// objects of the other lists that are not ALE candidates: shown in the station plan without positions
+const LSKEY={designated:'claimed',reported:'claimed',likely:'claimed?',race:'race',published:'listed',open:'open'};
+function otherRows(){if(!LISTS||!LISTS.rows||!PLAN)return[];const mine=new Set(LISTS.candidates||PLAN.rows.map(r=>r.cid));
+ const skyIds=new Set();Object.entries(PFLAGS).forEach(([c,g])=>{if(g.sky){skyIds.add(g.sky.object);(g.sky.aliases||[]).forEach(a=>skyIds.add(a))}
+  if(mine.has(c))(g.ext||[]).forEach(e=>{if(['xid','strong','confirmed','stated'].includes(e.strength))skyIds.add(e.ext_id)})});   // already one of your candidates
+ return LISTS.rows.filter(r=>!(r.ale||'').split('; ').some(c=>c&&mine.has(c))&&!Object.values(r.ids).flat().some(x=>skyIds.has(x)||mine.has(x))).map(r=>({cid:r.object,other:r,status:'nopos',k:LSKEY[r.status]||'listed',
+  text:[r.object,r.status,r.submitted_by,r.desig,r.notes,...Object.entries(r.ids).map(([k,v])=>k+' '+v.join(' '))].join(' ').toLowerCase()}))}
+function otherIds(r){return Object.entries(r.ids).map(([k,v])=>v.map(x=>x.startsWith(k)?x:k+' '+x).join(', '))}
+function otherFlag(o){const r=o.other,[txt,col]=EXSTATE[o.k];
+ const tip=`${(LISTS.row_status||{})[r.status]||r.status}${r.submitted_by?'\nSubmitted by '+r.submitted_by:''}${r.desig?'\nDesignation '+r.desig:''}\nIn the lists as: ${otherIds(r).join('; ')}${r.notes?'\n'+r.notes:''}`;
+ return `<span class="mflag" style="margin-left:0;background:${col}" title="${esc(tip)}">${esc(txt)}</span>`}
+function otherRow(o,i){const r=o.other,nc=COLS.length;
+ const notes=[...otherIds(r),r.submitted_by&&'by '+r.submitted_by.split(';')[0]+(r.submitted_by.includes(';')?' …':''),r.ale?'ALE '+r.ale+' not in your list: sync the dataset':null].filter(Boolean);
+ return `<tr data-o="${esc(r.object)}" style="background:${tint('#64748b',.06)};box-shadow:inset 4px 0 0 #94a3b8;cursor:pointer" title="open it in the Other lists tab">
+  <td class="num">${i}</td><td></td><td style="white-space:nowrap"><b>${esc(r.object)}</b></td><td class="flags">${otherFlag(o)}</td>
+  <td><span class="pill" style="background:#94a3b8" title="from another team's list: only its orbit shape is published, so it cannot be planned">other list</span></td><td></td>
+  <td class="num" title="absolute magnitude H (no position, so no V)">${r.H==null?'–':'H '+f(r.H)}</td>${'<td class="num">–</td>'.repeat(nc-8)}<td class="notes" style="white-space:nowrap;max-width:340px;overflow:hidden;text-overflow:ellipsis" title="${esc([r.submitted_by&&'Submitted by '+r.submitted_by,r.notes,r.possible&&'Possible link: '+r.possible,'No positions published: cannot be planned.'].filter(Boolean).join('\n'))}">${notes.map(t=>`<span class="tag">${esc(t)}</span>`).join('')}</td></tr>`}
 const EXLBL={designated:'designated',reported:'reported',submitted:'submitted',queued:'queued',published:'published',listed:'listed'};
 function extBadges(g,max){const X=(PRIOR&&PRIOR.external)||{},ST=X.status||{},SH=X.short||{},all=g.ext||[],n=max||2;
  const more=all.length>n?`<span class="mflag" style="background:#6b7280" title="${esc(all.slice(n).map(e=>e.source+' '+e.ext_id+' ('+e.status+', '+e.strength+')').join('\n'))}">+${all.length-n}</span>`:'';
- return all.slice(0,n).map(e=>{const c=(ST[e.status]||{}).color||'#6b7280',weak=!['stated','confirmed','strong'].includes(e.strength);
-  const tip=`${e.ext_id.startsWith(e.source)?'':e.source+' '}${e.ext_id}${e.desig?' = '+e.desig:''}: ${(ST[e.status]||{}).text||e.status}`+(e.strength=='stated'?' (their own flag)':e.strength=='confirmed'?' (confirmed by you)':` (orbit-shape match, ${e.strength}${e.corrob?'; agrees with '+e.corrob:''})`);
+ return all.slice(0,n).map(e=>{const c=(ST[e.status]||{}).color||'#6b7280',weak=!['stated','confirmed','strong','xid'].includes(e.strength);
+  const tip=`${e.ext_id.startsWith(e.source)?'':e.source+' '}${e.ext_id}${e.desig?' = '+e.desig:''}: ${(ST[e.status]||{}).text||e.status}`+(e.strength=='stated'?' (their own flag)':e.strength=='confirmed'?' (confirmed by you)':e.strength=='xid'?' (same object in the merged list)':e.strength=='possible'?' (possible link in the merged list)':` (orbit-shape match, ${e.strength}${e.corrob?'; agrees with '+e.corrob:''})`);
   return `<span class="mflag" style="background:${c}${weak?';opacity:.75':''}" title="${esc(tip)}">${esc(SH[e.source]||e.source)} ${esc(e.status=='designated'&&e.desig?e.desig:EXLBL[e.status]||e.status)}${weak?'?':''}</span>`}).join('')+more}
 const EXSTATE={claimed:['credit ✗','#be123c','Claimed by another team: discovery credit likely taken'],
  'claimed?':['maybe claimed','#e11d48','Probably the same object as one another team has already submitted or reported: credit may be taken'],
  race:['race','#d97706','Race: another team plans to submit it. Make sure a second night at this opposition is reported to the MPC (by anyone) before they do'],
  'race?':['race?','#f59e0b','Possible race: probably the same object as one another team plans to submit'],
  won:['race won','#16a34a','Race won: your second reported night at this opposition came before the other team submitted, so this opposition should be the discovery opposition (until they submit, nothing can change that)'],
- listed:['listed','#2563eb','In another team’s list, but nothing submitted to the MPC is known: credit not affected']};
-const EXRK={claimed:5,'claimed?':4,race:3,'race?':2,won:1.5,listed:1};
+ listed:['listed','#2563eb','In another team’s list, but nothing submitted to the MPC is known: credit not affected'],
+ open:['open','#0f766e','Open: in the merged list of the other teams’ candidates, with no known MPC report from anyone']};
+const EXRK={claimed:5,'claimed?':4,race:3,'race?':2,won:1.5,listed:1,open:0.5};
+const STRL={xid:'same object (merged list)',possible:'possible link',stated:'their own flag',confirmed:'confirmed by you',strong:'strong orbit match',probable:'probable orbit match',weak:'weak'};
 let _PST=null,_PSTsrc=null;const candSt=cid=>{if(_PSTsrc!==PRIOR){_PSTsrc=PRIOR;_PST=new Map(((PRIOR&&PRIOR.rows)||[]).map(r=>[r.cid,r.status]))}return _PST.get(cid)};
 const extLbl=e=>(e.ext_id.startsWith(e.source)?'':e.source+' ')+e.ext_id+(e.desig&&e.desig!=e.ext_id?' = '+e.desig:'');
-function extState(cid){const g=PFLAGS[cid];if(!g||!(g.ext&&g.ext.length))return null;const ST=((PRIOR&&PRIOR.external)||{}).status||{};let best=null;
- for(const e of g.ext){const c=(ST[e.status]||{}).credit,sure=['stated','confirmed','strong'].includes(e.strength);
+function extState(cid){const g=PFLAGS[cid];if(!g)return null;const ST=((PRIOR&&PRIOR.external)||{}).status||{};let best=null;
+ for(const e of g.ext||[]){if(e.status=='doubtful')continue;const c=(ST[e.status]||{}).credit,sure=['stated','confirmed','strong','xid'].includes(e.strength)&&e.status!='likely';
   const k=c=='taken'?(sure?'claimed':'claimed?'):c=='at risk'?(sure?'race':'race?'):'listed';if(!best||EXRK[k]>EXRK[best])best=k}
+ if(!best&&g.row=='open')best='open';
  if((best=='race'||best=='race?')&&candSt(cid)=='recovered')best='won';   // 2 nights reported this opposition, before their batch
  return best}
-const EXSHORT={designated:'designated',reported:'reported to the MPC',submitted:'submitted, in review',queued:'not yet submitted',published:'published, not submitted',listed:'listed'};
+const EXSHORT={likely:'likely already reported',designated:'designated',reported:'reported to the MPC',submitted:'submitted, in review',queued:'not yet submitted',published:'published, not submitted',listed:'listed'};
 function extNotes(cid){const g=PFLAGS[cid];if(!g)return[];
  const shown=new Set();
- const t=(g.ext||[]).filter(e=>e.strength!='stated').map(e=>{const L=extLbl(e),dup=e.corrob&&e.corrob.split(', ').every(c=>shown.has(c));shown.add(L);shown.add(e.source+' '+e.ext_id);
-  return `${L}: ${EXSHORT[e.status]||e.status}${e.strength=='confirmed'?' (confirmed by you)':e.strength=='strong'?'':' (probable match)'}${e.corrob&&!dup?' · agrees with '+e.corrob:''}`});
+ const t=(g.ext||[]).filter(e=>e.strength!='stated'||e.status=='likely').map(e=>{const L=extLbl(e),dup=e.corrob&&e.corrob.split(', ').every(c=>shown.has(c));shown.add(L);shown.add(e.source+' '+e.ext_id);
+  const who=e.note&&/^submitted by /.test(e.note)&&!/^(OrbitSift|TESS)$/.test(e.source)?' ('+e.note.replace(/^submitted by /,'').split(';').filter(w=>!/OrbitSift|\(likely\)/.test(w)).join(',').trim()+')':'';
+  return `${L}: ${EXSHORT[e.status]||e.status}${who=='  ()'||who==' ()'?'':who}${e.strength=='confirmed'?' (confirmed by you)':e.strength=='strong'||e.strength=='xid'?'':e.strength=='possible'?' (possible link)':' (probable match)'}${e.corrob&&!dup?' · agrees with '+e.corrob:''}`});
  (g.ext_weak||[]).forEach(e=>t.push(`resembles ${extLbl(e)} (${EXSHORT[e.status]||e.status}; weak)`));
  return t.length>3?t.slice(0,3).concat([`+${t.length-3} more (details ›)`]):t}
 function extFlag(cid){const k=extState(cid);if(!k)return'';const [txt,col,tip]=EXSTATE[k],g=PFLAGS[cid];
- return `<span class="mflag" style="background:${col}" title="${esc(tip+'\n'+(g.ext||[]).map(e=>'• '+extLbl(e)+' ('+e.status+', '+e.strength+')').join('\n'))}">${esc(txt)}</span>`}
-const notesTags=cid=>extNotes(cid).map(t=>`<span class="tag" style="border-left:3px solid ${(EXSTATE[extState(cid)]||[0,'#888'])[1]}">${esc(t)}</span>`).join('');
+ return `<span class="mflag" style="background:${col}" title="${esc(tip+'\n'+(g.ext||[]).filter(e=>e.status!='doubtful').map(e=>'• '+extLbl(e)+': '+(EXSHORT[e.status]||e.status)+' ('+(STRL[e.strength]||e.strength)+')').join('\n'))}">${esc(txt)}</span>`}
+const notesTags=cid=>{const o=(PFLAGS[cid]||{}).sky;return (o?`<span class="tag" style="border-left:3px solid #0d9488"><a href="${esc(o.url)}" target="_blank" rel="noopener">Skydex: ${esc(o.finding)}</a> · ${esc((o.discoverer||'').replace(/\s*\(@[^)]*\)/g,''))}${o.elements&&o.n_nights<2?' · orbit only, uncertainty unknown':''}</span>`:'')+extNotes(cid).map(t=>`<span class="tag" style="border-left:3px solid ${(EXSTATE[extState(cid)]||[0,'#888'])[1]}">${esc(t)}</span>`).join('')};
 function flagsCell(cid){const g=PFLAGS[cid];let h=mpcBadge(cid);
  if(g&&!extState(cid)&&(g.ext_weak||[]).length)h+=`<span class="mflag" style="background:#9ca3af" title="${esc('Weak orbit-shape resemblance only: probably a different object\n'+g.ext_weak.map(e=>'• '+extLbl(e)+' ('+e.status+')').join('\n'))}">list?</span>`;
  return h.replace(/^<span class="mflag" style="/,'<span class="mflag" style="margin-left:0;')}
 function flagRank(cid){const g=PFLAGS[cid];if(!g)return 0;const k=extState(cid);
- return (g.known=='identified'||g.known=='linked'?60:0)+({claimed:50,'claimed?':40,race:30,'race?':25,won:15,listed:10}[k]||0)+(g.itf_credit=='taken'?20:g.itf_credit=='at risk'?12:0)+(g.itf=='verified'?5:g.itf=='match'?2:0)+((g.ext_weak||[]).length?1:0)}
-function mpcBadge(cid){const g=PFLAGS[cid];if(!g)return'';let h='';const C=(PRIOR&&PRIOR.colors)||{};
+ return (g.known=='identified'||g.known=='linked'?60:0)+({claimed:50,'claimed?':40,race:30,'race?':25,won:15,listed:10,open:3}[k]||0)+(g.itf_credit=='taken'?20:g.itf_credit=='at risk'?12:0)+(g.itf=='verified'?5:g.itf=='match'?2:0)+((g.ext_weak||[]).length?1:0)}
+function dsBadge(g){if(!g||!g.ds)return'';const d=(g.ds_at||'').slice(0,10);
+ const T={added:['new','#0891b2',`New in the ALE dataset (sync of ${d})`+(g.ds_renamed_from?`: probably ${g.ds_renamed_from} renamed (same orbit); your observations stay under ${g.ds_renamed_from}`:'')],
+  changed:['updated','#7c3aed',`Changed in the ALE dataset (sync of ${d}): orbit, positions or status. Refit it (fit --changed) before planning.`],
+  dropped:['dropped','#475569',`No longer in the ALE dataset (since ${d}): dropped or relabelled by the ALE team`+(g.ds_renamed?`; probably renamed ${g.ds_renamed} (same orbit)`:'')+'. Kept here with your observations.']}[g.ds];
+ return T?`<span class="mflag" style="background:${T[1]}" title="${esc(T[2])}">${T[0]}${g.ds_renamed?' → '+esc(g.ds_renamed):''}</span>`:''}
+function skyBadge(g){const o=g&&g.sky;if(!o)return'';
+ const tip=`Posted on Skydex: ${o.finding} (${o.url})\nBy ${o.discoverer}${o.date?', '+o.date:''} · status: ${o.status||'?'}${o.withdrawn?' (withdrawn)':''}${o.mpc?'\nMPC: '+o.mpc:''}${o.reported_to?'\nReported: '+o.reported_to:''}${o.desig?'\nDesignation: '+o.desig:''}${o.aliases&&o.aliases.length?'\nAlso: '+o.aliases.join(', '):''}\n`+
+  (o.elements&&o.n_nights<2?'Orbit from the finding only (no usable astrometry): uncertainty unknown.':`${o.n_obs} positions on ${o.n_nights} nights from the finding${o.elements?', plus its orbit':''}.`)+(o.gone?`\nNo longer on Skydex (since ${o.gone.slice(0,10)}).`:'');
+ return `<span class="mflag" style="background:${o.gone||o.withdrawn?'#64748b':'#0d9488'}" title="${esc(tip)}">Skydex${o.gone?' (gone)':o.withdrawn?' (withdrawn)':''}</span>`}
+function mpcBadge(cid){const g=PFLAGS[cid];if(!g)return'';let h=skyBadge(g)+dsBadge(g);const C=(PRIOR&&PRIOR.colors)||{};
  if(g.known=='identified')h+=`<span class="mflag" style="background:${C.identified||'#dc2626'}" title="Its positions fit the orbit of the known object ${esc(g.desig)} (rms ${f(g.known_rms,1)}″): already designated at the MPC">= ${esc(g.desig)}</span>`;
  else if(g.known=='linked')h+=`<span class="mflag" style="background:${C.linked||'#dc2626'}" title="One orbit fits both its positions and the MPC observations of ${esc(g.desig)} (candidate residuals ${f(g.known_rms,2)}″ rms): already designated at the MPC, with a poor orbit">= ${esc(g.desig)}</span>`;
  h+=extBadges({ext:(g.ext||[]).filter(e=>e.strength=='stated')},3);    // a team's own flag, e.g. ALE reported
@@ -5528,13 +6458,18 @@ function renderTable(){
  const nPre=rows.length;rows=rows.filter(passF);const nSl=nPre-rows.length;
  if(statusFilter!='all')rows=rows.filter(r=>r.status==statusFilter);
  if(q)rows=rows.filter(r=>(r.cid+' '+r.status+' '+r.tags.join(' ')+' '+extText(r.cid)).toLowerCase().includes(q));
+ let oth=$('#withlists').checked&&statusFilter=='all'&&!$('#onlypri').checked&&!$('#onlymine').checked?otherRows():[];
+ if($('#hidempc').checked)oth=oth.filter(o=>!(o.k=='claimed'||o.k=='claimed?'));
+ {const v=$('#extf').value;if(v)oth=oth.filter(o=>v=='in'?true:v=='none'?false:v=='taken'?(o.k=='claimed'||o.k=='claimed?'):v=='risk'?o.k=='race':v=='won'?false:v=='open'?o.k=='open':v=='hide'?!(o.k=='claimed'||o.k=='claimed?'):true)}
+ if(q)oth=oth.filter(o=>o.text.includes(q));
+ {const R={claimed:0,'claimed?':1,race:2,listed:3,open:4};oth.sort((a,b)=>sortKey=='flagrank'?(R[a.k]-R[b.k])*(sortAsc?-1:1)||a.cid.localeCompare(b.cid):sortKey=='cid'&&!sortAsc?b.cid.localeCompare(a.cid):a.cid.localeCompare(b.cid))}
  const ok=r=>(r.observable&&!r.faint)?0:1;
  if(sortKey)rows.sort((a,b)=>{const x=a[sortKey],y=b[sortKey];return ((x>y)-(x<y))*(sortAsc?1:-1)});
  else rows.sort((a,b)=>ok(a)-ok(b)||(rank=='promise'?(b.promise-a.promise)||(b.score-a.score):(b.score-a.score)));
  const N=PLAN.meta.window_days;
  $('#tbl thead').innerHTML='<tr>'+COLS.map(([h,k,c],i)=>`<th class="${c||''}" data-k="${k||''}">${h.replace('Nn',N+' n')}${sortKey&&k==sortKey?(sortAsc?' ▲':' ▼'):''}</th>`).join('')+'</tr>';
  document.querySelectorAll('#tbl th').forEach(th=>{if(th.dataset.k)th.onclick=()=>{const k=th.dataset.k;if(sortKey==k)sortAsc=!sortAsc;else{sortKey=k;sortAsc=['cid','best_ut','win_ut','ra_deg','dec_deg'].includes(k)};renderTable()}});
- if(!rows.length){$('#tbl tbody').innerHTML=`<tr><td colspan="${COLS.length}" class="empty">No candidate matches. Try “include too faint / not observable”, a fainter limit or a lower minimum altitude.</td></tr>`}
+ if(!rows.length){$('#tbl tbody').innerHTML=`<tr><td colspan="${COLS.length}" class="empty">No candidate matches. Try “include too faint / not observable”, a fainter limit or a lower minimum altitude.</td></tr>`+oth.map((o,i)=>otherRow(o,i+1)).join('')}
  else $('#tbl tbody').innerHTML=rows.map((r,i)=>{const c=COLORS[r.status]||'#888';const dim=ok(r)?'opacity:.55;':'';
   return `<tr data-c="${esc(r.cid)}" class="${r.cid==SEL?'sel':''}" style="${dim}background:${tint(c,.12)};box-shadow:inset 4px 0 0 ${c}">
   <td class="num">${i+1}</td><td class="star${r.priority?' on':''}" data-star="${esc(r.cid)}" title="${RO?(r.priority?'priority target':''):'toggle priority'}">★</td><td style="white-space:nowrap"><b>${esc(r.cid)}</b></td><td class="flags">${flagsCell(r.cid)}</td><td title="${esc(INIT.status_help[r.status]||'')}">${pill(r.status)}</td>
@@ -5543,9 +6478,11 @@ function renderTable(){
   <td class="num" title="${r.nights_win??0} nights with ≥1 h">${f(r.hours_win,0)}</td><td>${esc(r.ra)}</td><td>${esc(r.dec)}</td><td class="num">${sg(r.smaj)}</td>
   <td class="num">${f(r.moon_sep,0)}</td><td class="num">${f(r.score,0)}</td><td class="num">${f(r.promise,0)}</td>
   <td class="notes">${(r.observable?[]:['not observable']).concat(r.tags.filter(t=>t!='★ priority'&&t!='not yet recovered'&&!t.startsWith('assigned to '+here)&&!t.startsWith('MPC '))).map(t=>`<span class="tag">${esc(t)}</span>`).join('')}${notesTags(r.cid)}</td></tr>`}).join('');
+ if(rows.length&&oth.length)$('#tbl tbody').insertAdjacentHTML('beforeend',`<tr><td colspan="${COLS.length}" class="small mut" style="padding:10px 8px 4px;background:var(--bg,#fff)"><b>${oth.length} object${oth.length==1?'':'s'} from the other teams' lists</b> that are not ALE candidates: only orbit shapes are published (no positions), so they cannot be planned. Click one for its details.</td></tr>`+oth.map((o,i)=>otherRow(o,rows.length+i+1)).join(''));
  document.querySelectorAll('#tbl tbody tr[data-c]').forEach(tr=>tr.onclick=()=>openCand(tr.dataset.c));
+ document.querySelectorAll('#tbl tbody tr[data-o]').forEach(tr=>tr.onclick=()=>{setView('lists');setTimeout(()=>{$('#lsq').value=tr.dataset.o;LSEL.clear();Object.keys(LSLBL).forEach(k=>LSEL.add(k));$('#lsnot').checked=false;loadLists()},50)});
  if(!RO)document.querySelectorAll('#tbl td[data-star]').forEach(td=>td.onclick=e=>{e.stopPropagation();togglePriority(td.dataset.star,!td.classList.contains('on'))});
- $('#count').textContent=`${rows.length} shown · ${PLAN.counts.faint} too faint · ${PLAN.counts.unobservable} not observable`+(nSl?` · ${nSl} hidden by sliders`:'')+(nMpc?` · ${nMpc} MPC match${nMpc==1?'':'es'} hidden`:'')+(nExt?` · ${nExt} hidden by the other-lists filter`:'')+extCount(rows)}
+ $('#count').textContent=`${rows.length} shown · ${PLAN.counts.faint} too faint · ${PLAN.counts.unobservable} not observable`+(nSl?` · ${nSl} hidden by sliders`:'')+(nMpc?` · ${nMpc} already reported hidden`:'')+(oth.length?` · ${oth.length} from other lists (no positions)`:'')+(nExt?` · ${nExt} hidden by the other-lists filter`:'')+extCount(rows)}
 function extCount(rows){const n={in:0,taken:0,risk:0};rows.forEach(r=>{const g=extOf(r.cid);if(g){n.in++;const k=extState(r.cid);if(k=='claimed'||k=='claimed?')n.taken++;else if(k=='race'||k=='race?')n.risk++}});
  return n.in?` · ${n.in} shown are in other lists (${n.taken} claimed, ${n.risk} race${n.risk==1?'':'s'})`:''}
 async function loadProgress(){
@@ -5957,6 +6894,8 @@ def serve(db, host="127.0.0.1", port=8765, open_browser=False, window_days=30):
                     return self._json(wamo_payload(db))
                 if u.path == "/api/obslog":
                     return self._json(obslog_payload(db))
+                if u.path == "/api/lists":
+                    return self._json(ext_rows_payload(db))
                 if u.path == "/api/prior":
                     return self._json(prior_payload(db))
                 if u.path == "/api/prior/status":
@@ -6069,6 +7008,14 @@ def serve(db, host="127.0.0.1", port=8765, open_browser=False, window_days=30):
                     return self._json(dict(ok=True))
                 if self.path == "/api/ext/match":
                     return self._json(dict(ok=True, messages=ext_match(db)))
+                if self.path == "/api/skydex":
+                    msgs = []
+                    with db.lock:
+                        r = skydex_sync(db, None, refresh=bool(data.get("refresh")), log=msgs.append)
+                    return self._json(dict(ok=True, messages=[f"Skydex: {r['findings']} outer-Solar-System findings -> {r['candidates']} candidates "
+                                                             f"({r['observations']} new positions, {r['downloaded']} files downloaded)"]
+                                           + ([f"{len(r['elements_only'])} with the finding's orbit only"] if r["elements_only"] else [])
+                                           + ([f"{len(r['skipped'])} skipped (no orbit, too few positions)"] if r["skipped"] else [])))
                 if self.path == "/api/prior/purge":
                     if job["running"]:
                         raise ValueError("cancel the running search first")
@@ -6164,8 +7111,20 @@ def open_db(args):
 def cmd_sync(args):
     db = open_db(args)
     res = sync_dataset(db, args.source, refresh=args.refresh)
-    print(f"Synced {res['candidates']} candidates; {res['observations']} dataset observations "
-          f"({res['new_observations']} new). Next: `fit --all`.")
+    print(f"Synced {res['candidates']} candidates: {len(res['added'])} new, {len(res['changed'])} changed, "
+          f"{len(res['dropped'])} no longer in the dataset; {res['new_observations']} new dataset positions.")
+    for k, lab in (("added", "New"), ("changed", "Changed"), ("dropped", "No longer listed (kept, marked dropped)")):
+        if res[k]:
+            print(f"  {lab}: {', '.join(res[k][:60])}{' …' if len(res[k]) > 60 else ''}")
+    for o, n in res["renamed"]:
+        print(f"  {o} was probably renamed {n} (same orbit): your observations of {o} stay under {o}.")
+    if not args.refresh:
+        print("  (Positions were downloaded again only for new and changed entries: add --refresh to re-check them all.)")
+    if (res["added"] or res["changed"]) and len(res["added"]) < res["candidates"]:
+        ids = res["added"] + res["changed"]
+        print("Next:\n  python tnotrack.py fit --changed        (orbits of the new and changed candidates)\n"
+              f"  python tnotrack.py mpcsearch {' '.join(ids) if len(ids) <= 30 else '--resume'}\n"
+              "  python tnotrack.py external match       (other teams' lists; or import a newer merged list)")
     if not db.q("SELECT 1 FROM obscodes LIMIT 1"):
         print("Tip: run `obscodes` once to download exact MPC observatory coordinates.")
 
@@ -6229,6 +7188,9 @@ def cmd_station(args):
 def cmd_fit(args):
     db = open_db(args)
     ids = db.candidate_ids() if args.all or not args.ids else [db.resolve_id(i) or i for i in args.ids]
+    if getattr(args, "changed", False):
+        ch = json.loads(db.get_meta("dataset_changes") or "{}")
+        ids = [i for i in (ch.get("added", []) + ch.get("changed", [])) if db.candidate(i)]
     if args.missing:
         have = {o["cand_id"] for o in db.orbits()}
         ids = [i for i in ids if i not in have]
@@ -6946,6 +7908,7 @@ def build_parser():
     s.set_defaults(func=cmd_station)
 
     s = sub.add_parser("fit", help="fit orbits")
+    s.add_argument("--changed", action="store_true", help="only the candidates the last sync added or changed")
     s.add_argument("ids", nargs="*")
     s.add_argument("--all", action="store_true")
     s.add_argument("--missing", action="store_true", help="only candidates without an orbit")
@@ -7093,6 +8056,13 @@ def build_parser():
     s.add_argument("--all", action="store_true", help="list every candidate, not only those with matches")
     s.add_argument("--details", action="store_true", help="print every match with its MPC lines")
     s.set_defaults(func=cmd_mpcsearch)
+
+    s = sub.add_parser("skydex", help="import the TNO candidates posted on Skydex (skydex.org) as candidates to track")
+    s.add_argument("--source", help="a local clone of github.com/macrogrants/skydex instead of downloading")
+    s.add_argument("--refresh", action="store_true", help="download every file again, even if unchanged")
+    s.add_argument("--withdrawn", action="store_true", help="also import findings their authors withdrew")
+    s.add_argument("--no-fit", action="store_true", help="import only; fit the orbits later (fit SKY... or fit --all)")
+    s.set_defaults(func=cmd_skydex)
 
     s = sub.add_parser("external", help="other teams' lists (OrbitSift, TESS, ALE flags): import, match by orbit shape, review")
     s.add_argument("action", nargs="?", default="list", choices=["list", "import", "match", "confirm", "reject", "undo", "clear"])

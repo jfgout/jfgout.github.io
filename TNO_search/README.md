@@ -37,6 +37,26 @@ python tnotrack.py station add <CODE> --lim-mag 23.5 --fov 12 --min-alt 30   # y
 
 A station that isn't in the MPC list can be given coordinates directly: `--lat 31.68 --lon -110.88 --alt 2300` (east longitude; negative means west).
 
+## When the ALE team updates its list
+
+The ALE dataset changes as their scan of the DECam archive continues: candidates are added, dropped or renamed, and orbits and positions are refreshed. To bring your copy up to date (your own observations, logs and assignments are never touched):
+
+```
+python tnotrack.py sync --refresh          # read the dataset again (first time after an update: --refresh checks every candidate)
+python tnotrack.py fit --changed           # refit the new and changed candidates
+python tnotrack.py mpcsearch <IDs it lists>  # search the MPC and the ITF for them (or: mpcsearch --resume)
+python tnotrack.py external match          # match them with the other teams' lists (or import a newer merged list)
+python tnotrack.py report --out ...        # regenerate the static report, if you publish one
+```
+
+- **`sync`:** reads candidates.csv fresh every time and lists what changed: new candidates, changed ones (orbit, positions or status), and those no longer in the dataset.
+  - **Downloads:** without `--refresh`, a candidate's positions are downloaded again only when its line in candidates.csv changed; `--refresh` downloads them all.
+  - **Revised positions** replace the old ones.
+- **Dropped candidates** stay in your database with your observations, marked *dropped*.
+- **Renamed candidates:** if a dropped candidate has the same orbit as a new one, `sync` says it was probably renamed. Your observations stay under the old ID.
+- **Flags:** the GUI shows **new**, **updated** and **dropped** (**dropped → C…** for a probable rename) in the Flags column until the next update. Hover for the date.
+- **Re-run sync** whenever you like: a sync that finds nothing new keeps the last list of changes.
+
 ## Every night
 
 ```
@@ -189,11 +209,76 @@ Each tracklet found is one of:
 
 The magnitude difference from the prediction (ΔV, with rough band corrections) is shown as a warning only. The *Searchable* column gives the years in which the prediction is good enough to search, with the 4σ ellipse inside 3°. A short-arc candidate can't be searched far from its arc.
 
-**Flags.** A candidate that is the same object as a known one (*identified* or *linked*) gets a red **= designation** badge. Tracklets from other stations that fit add **ITF ✓n**, and unconfirmed ones **ITF ?n**. Yours and the team's don't flag a candidate. The badges appear in the station table, the most-promising table, the candidate panel and the static report. `cand list` has an *MPC search* column, and `plan` adds an "MPC …" note. **hide MPC matches** (station tab) hides the identified candidates and those with fitting ITF tracklets.
+**Flags.** A candidate that is the same object as a known one (*identified* or *linked*) gets a red **= designation** badge. Tracklets from other stations that fit add **ITF ✓n**, and unconfirmed ones **ITF ?n**. Yours and the team's don't flag a candidate. The badges appear in the station table, the most-promising table, the candidate panel and the static report. `cand list` has an *MPC search* column, and `plan` adds an "MPC …" note. **hide already reported** (station tab) hides the identified candidates, those with fitting ITF tracklets, and those reported by another team.
 
 In the interface, the **MPC search** tab has a **Search the MPC** button. Leave the box next to it empty to search all candidates, or type one or more IDs (`C033, C504`). The table then shows just those candidates, with or without matches, and the candidates just searched are outlined. **Clear results…** deletes the stored results of the candidates in the box, or of all of them. When clearing everything, it also offers to delete the downloaded files. The search runs in the background with a progress bar and a **Cancel** button, so you can keep working. Cancelling keeps the results of the candidates already done, and **skip candidates already searched** continues from there. **↻** on a row, or **Search the MPC for …** in the candidate panel, searches that one candidate again. The tab shows the files in use, your stations, and a row per candidate with matches. **▸** opens every known object and ITF tracklet found, with its offset, significance, rate, refit result and the MPC lines. Designations link to the MPC database page. Expect well under a minute for the known-object search. The first ITF search spends most of its time downloading and indexing the file, and later searches reuse the index.
 
-## Other searches (OrbitSift, TESS, the ALE team)
+## Skydex findings as candidates to track
+
+[Skydex](https://skydex.org) is where many searchers post their finds (DECam, Rubin, Euclid, Roman, MPC ITF links...). Most TNO findings there come with a full orbit (with mean anomaly and epoch) and their astrometry, so unlike the other lists they can be planned and observed. To bring them in:
+
+```
+python tnotrack.py skydex              # or: Other lists tab › Update from Skydex
+```
+
+- **What is read:** the program reads the Skydex repository on GitHub (github.com/macrogrants/skydex). The first run downloads about 800 small files; later runs only the files that changed. `--source <folder>` reads a local clone instead.
+- **Which findings are kept:**
+  - findings of moving objects whose kind is outer Solar System (TNO, KBO, centaur, scattered, detached…) or whose orbit has a ≥ 25 au;
+  - precoveries of known objects, null results and audits are skipped;
+  - withdrawn findings are skipped unless you add `--withdrawn`.
+- **What each object brings:**
+  - the finding's orbit (front matter `viewer_data.el`, or the batch's orbit file);
+  - every position in its ADES, MPC 80-column or astrometry CSV files, including follow-ups;
+  - for batches, positions are matched to objects by tracklet ID or file name.
+- **Orbits:**
+  - *Fitted* from the posted positions when they span at least ~300 days on 2+ nights.
+  - Otherwise the *finding's own orbit* is used (flagged: uncertainty unknown), because it usually rests on more data than was posted.
+  - Objects with neither are skipped: a one-night tracklet cannot be pointed at.
+  - **H** is taken from the finding, or estimated from the posted magnitudes.
+- **They become ordinary candidates:** they are planned, ranked, logged and searched like ALE candidates (`mpcsearch`, `external match`), under their own names (e.g. DP2-U001, XMM40D, MC-KBO01).
+  - **Skydex flag:** hover it for the finding, its author, its MPC note and the date.
+  - **Notes column:** links to the finding.
+  - **Name clash:** a name already used by an ALE candidate becomes SKY-<name>.
+- **Their positions are not yours:** they never count as your team's reported nights. If you log or import your own positions of a Skydex object, those count as yours, even when the finding already reposted them (as your DP2-U001 follow-up was).
+- **The other teams' status:** objects that are also in the merged list (OrbitSift, Skydex posts…) get the MPC status flags from it (credit ✗, race…).
+- **Run it again** to pick up new findings and updates. An object no longer on Skydex is kept, flagged *Skydex (gone)*.
+
+## Other searches (OrbitSift, TESS, Giorgi, Barbaste, Skydex, the ALE team)
+
+### The merged list (recommended)
+
+`TNO candidates master.csv` merges six lists into one row per object: ALE/OpenRSI, the OrbitSift catalog (407 objects), TESS (Han et al.), Giorgi (NSC north), Barbaste (2026-11-15) and the Skydex posts, with who says they submitted each object. Import it like any other list:
+
+```
+python tnotrack.py external import "TNO candidates master.csv"
+```
+
+It replaces the separate OrbitSift, TESS, Giorgi, Barbaste, Skydex and ALE-flag imports. Import a newer version again to update it.
+
+- **Cross-identifications:** when the merged list says an object is one of your ALE candidates (C180 = OrbitSift GCT0349 = TESS TNO-1), the program uses that link directly instead of an orbit-shape guess. Its looser pairs ("Possible links") become *possible links*, treated like a probable match. The objects it doesn't link to an ALE candidate are still matched by orbit shape.
+- **MPC status of each object:**
+  - *designated*;
+  - *reported* (someone says they reported or submitted it);
+  - *likely reported* (Giorgi's "likely", or the ALE flag "others' unlinked MPC tracklets exist");
+  - *race* (OrbitSift "not yet submitted", or a Skydex post prepared but not submitted);
+  - *published only* (e.g. TESS alone);
+  - *open* (no known report from anyone).
+- **On your candidates:** the Flags column shows *credit ✗* (reported or designated), *maybe claimed* (likely reported, or a possible link to a reported object), *race* / *race?*, *race won* (you already have two reported nights), *listed*, or **open** (in the merged list with no known report). The ALE flags *ALE reported*, *ALE likely* and *ALE doubtful* (not seen where expected, or held back) appear as their own badges. The Notes column gives who submitted, e.g. *Barbaste PBFE14: submitted, in review (Barbaste 2026-11-15)*. The station-plan filter **Other lists** has an *open (no known report)* option.
+- **Other lists tab:** all the objects in the merged list, including those that are not ALE candidates. For each: its MPC status, its IDs in each list, your matching candidate (click it to open it), who submitted it, designation, H, a, e, i and notes. You can filter by status, show only objects that are not your candidates, search, and export to CSV. The tab is also in the static report.
+- **Station plan:** with **other lists' objects** ticked (the default), the objects of the merged list that are not ALE candidates follow your candidates, under a separator.
+  - They show their MPC status flag (hover it for who submitted it, the designation and their IDs), an *other list* status, H, and their IDs in the Notes column. The observing columns are empty.
+  - Click one to open it in the Other lists tab.
+  - The text filter, the Other lists filter and **hide already reported** apply to them too.
+- **hide already reported** (station plan, also the most-promising list) hides every candidate already reported to the MPC by someone:
+  - designated, or identified with a known object;
+  - reported or submitted by another team (credit ✗), likely reported, or a possible link to such an object (maybe claimed);
+  - or with other stations' tracklets in the Isolated Tracklet File that fit its orbit.
+
+  Races and open candidates stay.
+- **Only ALE candidates can be planned.** The other lists give orbit shapes (a, e, i, node, perihelion) but no epoch or mean anomaly, so there are no positions to observe. An ALE ID in the merged list that is not in your candidate list is shown greyed: sync the dataset to get it.
+- Statuses are as the authors state them on the list's date, and change daily.
+
+### Separate lists
 
 Other teams publish candidates that may be yours, usually with only a, e, i and a magnitude, and with their positions withheld. Import their lists, and every candidate is matched by orbit shape:
 
@@ -255,7 +340,7 @@ Matches are probabilistic. They are most reliable at high inclination or eccentr
 - **Other lists filter** (station plan toolbar, also applies to the most-promising list): any · in another list · claimed or maybe claimed · race · race won · in no other list · hide claimed. The line under the toolbar counts how many of the candidates shown are in other lists.
 - **Text filters** (station plan and Observations tab) also search the other lists: type *GCT0264*, *TESS* or *OrbitSift*.
 - **Observations CSV** has an *other_lists* column.
-- **Discovery credit:** the column and the **credit ✗ / ?** badge take other teams' reports into account. **hide MPC matches** also hides candidates likely taken by another team.
+- **Discovery credit:** the column and the **credit ✗ / ?** badge take other teams' reports into account. **hide already reported** hides candidates already reported by anyone (see the merged list above).
 - **MPC search tab:**
   - an *Other searches* column, with each match (Δa, Δe, Δi, magnitude, chance, multiplicity) under ▸;
   - **import a list…**, **re-match** (after new orbit fits), and the list of their objects that match none of yours;
